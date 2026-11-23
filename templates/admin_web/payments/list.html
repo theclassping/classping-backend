@@ -6,7 +6,7 @@
 {% block content %}
 <div class="page-header">
     <div><h2>Payments</h2><p class="text-muted">Review submitted payments and their invoice status.</p></div>
-    <a href="{% url 'admin_web:payment_create' %}" class="btn btn-primary">Add Payment</a>
+    <div class="inline-actions"><a href="{% url 'admin_web:payment_import' %}" class="btn">Import</a>{% url 'admin_web:payment_export' as export_url %}{% include "admin_web/includes/export_buttons.html" %}<a href="{% url 'admin_web:payment_create' %}" class="btn btn-primary">Add Payment</a></div>
 </div>
 <form method="get" class="filter-bar">
     <div class="form-group">

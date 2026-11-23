@@ -6,6 +6,7 @@
 {% block content %}
 <div class="page-header">
     <div><h2>Withdrawals</h2><p class="text-muted">Stuck withdrawals timed out at the provider and need an ops check.</p></div>
+    <div class="inline-actions">{% url 'admin_web:withdrawal_export' as export_url %}{% include "admin_web/includes/export_buttons.html" %}</div>
 </div>
 <form method="get" class="filter-bar">
     <div class="form-group">

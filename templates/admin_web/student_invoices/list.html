@@ -2,7 +2,7 @@
 {% block title %}Student Invoices - ClassPing Admin{% endblock %}
 {% block page_title %}<h1>Student Invoices</h1>{% endblock %}
 {% block content %}
-<div class="page-header"><div><h2>Student Invoices</h2><p class="text-muted">Generated invoices and payment status.</p></div></div>
+<div class="page-header"><div><h2>Student Invoices</h2><p class="text-muted">Generated invoices and payment status.</p></div><div class="inline-actions">{% url 'admin_web:student_invoice_export' as export_url %}{% include "admin_web/includes/export_buttons.html" %}</div></div>
 <form method="get" class="filter-bar">
     <div class="form-group"><label for="invoice-search">Search</label><input id="invoice-search" type="search" name="q" value="{{ search }}" placeholder="Invoice, student, or fee type"></div>
     <div class="form-group"><label for="invoice-status">Status</label><select id="invoice-status" name="status" data-searchable><option value="">All statuses</option>{% for value, label in statuses %}<option value="{{ value }}" {% if status == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>

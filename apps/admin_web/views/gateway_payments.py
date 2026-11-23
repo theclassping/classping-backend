@@ -1,5 +1,6 @@
 """Admin web pages for payment gateway checkouts (Classping admins / ops)."""
 
+from ..import_export import export_response, format_datetime
 from ..views_common import *
 from apps.core.exceptions import CodedAPIException
 from payment_aggregator.exceptions import PaymentAggregatorError
@@ -8,9 +9,9 @@ from apps.payment_gateway import services as gateway_services
 from apps.payment_gateway.models import GatewayPayment
 
 
-@platform_admin_required
-def gateway_payment_list(request):
-    payments = GatewayPayment.objects.select_related("branch__school", "student").order_by("-created_at")
+def _filtered_gateway_payments(request):
+    """Checkouts matching the list filters; shared by the list page and export."""
+    payments = GatewayPayment.objects.select_related("branch__school", "student", "guardian__user").order_by("-created_at")
     status_filter = request.GET.get("status", "")
     branch_id = request.GET.get("branch", "")
     flag = request.GET.get("flag", "")
@@ -35,6 +36,41 @@ def gateway_payment_list(request):
             | Q(student__first_name__icontains=search)
             | Q(student__last_name__icontains=search)
         )
+    return payments, status_filter, branch_id, flag, settlement, search
+
+
+GATEWAY_PAYMENT_EXPORT_HEADERS = [
+    "id", "payment_no", "school_name", "branch_name", "student_name", "guardian_email",
+    "provider", "channel_code", "payment_method", "status", "invoice_total", "transaction_fee",
+    "amount", "provider_trx_id", "created_at", "expires_at", "paid_at", "settled_at",
+    "cancelled_at", "cancel_reason", "needs_refund", "needs_review", "review_note",
+    "refund_status", "refund_no", "refund_amount", "refunded_at",
+]
+
+
+@platform_admin_required
+def gateway_payment_export(request):
+    data = []
+    for payment in _filtered_gateway_payments(request)[0]:
+        student = payment.student
+        data.append([
+            payment.pk, payment.payment_no, payment.branch.school.name, payment.branch.name,
+            " ".join(p for p in (student.first_name, student.last_name) if p),
+            payment.guardian.user.email if payment.guardian.user_id else "",
+            payment.provider, payment.channel_code, payment.payment_method, payment.status,
+            payment.invoice_total, payment.transaction_fee, payment.amount, payment.provider_trx_id or "",
+            format_datetime(payment.created_at), format_datetime(payment.expires_at),
+            format_datetime(payment.paid_at), format_datetime(payment.settled_at),
+            format_datetime(payment.cancelled_at), payment.cancel_reason,
+            "yes" if payment.needs_refund else "no", "yes" if payment.needs_review else "no", payment.review_note,
+            payment.refund_status, payment.refund_no or "", payment.refund_amount, format_datetime(payment.refunded_at),
+        ])
+    return export_response(request, "online_payments", GATEWAY_PAYMENT_EXPORT_HEADERS, data, "Online Payments")
+
+
+@platform_admin_required
+def gateway_payment_list(request):
+    payments, status_filter, branch_id, flag, settlement, search = _filtered_gateway_payments(request)
     return render(
         request,
         "admin_web/gateway_payments/list.html",

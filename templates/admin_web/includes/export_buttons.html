@@ -1,0 +1,3 @@
+{# Export the current (filtered) list. Usage: {% url 'admin_web:x_export' as export_url %}{% include "admin_web/includes/export_buttons.html" %} #}
+<a href="{{ export_url }}?format=xlsx{% if request.GET %}&amp;{{ request.GET.urlencode }}{% endif %}" class="btn">Export XLSX</a>
+<a href="{{ export_url }}?format=csv{% if request.GET %}&amp;{{ request.GET.urlencode }}{% endif %}" class="btn">Export CSV</a>

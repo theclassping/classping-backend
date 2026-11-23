@@ -6,7 +6,7 @@
 {% block content %}
 <div class="page-header">
     <div><h2>{{ settlement_file.file_name }}</h2><p class="text-muted">Imported {{ settlement_file.created_at|date:"Y-m-d H:i" }} by {{ settlement_file.imported_by.email|default:"-" }}</p></div>
-    <a href="{% url 'admin_web:settlement_list' %}" class="btn">Back to settlements</a>
+    <div class="inline-actions">{% url 'admin_web:settlement_export' settlement_file.pk as export_url %}{% include "admin_web/includes/export_buttons.html" %}<a href="{% url 'admin_web:settlement_list' %}" class="btn">Back to settlements</a></div>
 </div>
 
 <div class="card">

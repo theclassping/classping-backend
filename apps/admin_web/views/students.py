@@ -119,7 +119,7 @@ def student_export(request):
             student.branch.name if student.branch else "", student.branch.school.name if student.branch else "",
         ])
     if request.GET.get("format", "csv").lower() == "xlsx":
-        response = HttpResponse(make_xlsx(headers, data), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response = HttpResponse(make_xlsx(headers, data, "Students"),content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         response["Content-Disposition"] = 'attachment; filename="students.xlsx"'
     else:
         output = io.StringIO()

@@ -6,6 +6,7 @@ Import (settles matching paid checkouts, flags the rest for review)."""
 import base64
 
 from ..forms import SettlementUploadForm
+from ..import_export import export_response, format_datetime
 from ..views_common import *
 from apps.core.exceptions import CodedAPIException
 from apps.payment_gateway import settlement as settlement_services
@@ -100,15 +101,39 @@ def settlement_preview(request):
     return render(request, "admin_web/settlements/preview.html", {"preview": preview, "rows": rows})
 
 
-@platform_admin_required
-def settlement_detail(request, pk):
-    settlement_file = get_object_or_404(SettlementFile.objects.select_related("imported_by"), pk=pk)
+def _filtered_lines(request, settlement_file):
     lines = settlement_file.lines.select_related("gateway_payment")
     result = request.GET.get("result", "")
     if result == "review":
         lines = lines.filter(result__in=SettlementLine.REVIEW_RESULTS)
     elif result in SettlementLine.Result.values:
         lines = lines.filter(result=result)
+    return lines, result
+
+
+@platform_admin_required
+def settlement_export(request, pk):
+    settlement_file = get_object_or_404(SettlementFile, pk=pk)
+    headers = [
+        "line_no", "line_type", "provider_type", "pay_method", "provider_trx_id", "original_trx_id",
+        "reference_no", "online_payment_no", "amount", "fee", "settle_amount", "transaction_at",
+        "settled_at", "result", "note",
+    ]
+    data = [
+        [line.line_no, line.line_type, line.provider_type, line.pay_method, line.provider_trx_id,
+         line.original_trx_id, line.reference_no,
+         line.gateway_payment.payment_no if line.gateway_payment else "",
+         line.amount, line.fee, line.settle_amount, format_datetime(line.transaction_at),
+         format_datetime(line.settled_at), line.result, line.note]
+        for line in _filtered_lines(request, settlement_file)[0].order_by("line_no")
+    ]
+    return export_response(request, "settlement_{}".format(settlement_file.pk), headers, data, "Settlement")
+
+
+@platform_admin_required
+def settlement_detail(request, pk):
+    settlement_file = get_object_or_404(SettlementFile.objects.select_related("imported_by"), pk=pk)
+    lines, result = _filtered_lines(request, settlement_file)
     return render(
         request,
         "admin_web/settlements/detail.html",

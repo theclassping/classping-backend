@@ -6,7 +6,7 @@
 {% block content %}
 <div class="page-header">
     <div><h2>{{ branch.school.name }} - {{ branch.name }}</h2><p class="text-muted">Available {{ wallet.available_balance|default:"0" }} · Pending {{ wallet.pending_balance|default:"0" }}</p></div>
-    <a href="{% url 'admin_web:wallet_list' %}" class="btn">Back to wallets</a>
+    <div class="inline-actions">{% url 'admin_web:wallet_ledger_export' branch.pk as export_url %}{% include "admin_web/includes/export_buttons.html" %}<a href="{% url 'admin_web:wallet_list' %}" class="btn">Back to wallets</a></div>
 </div>
 
 {% if unsettled_count %}
