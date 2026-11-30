@@ -48,8 +48,12 @@ class PresignUrlView(APIView):
     Request body:
     {
         "filename": "logo-1.png",
-        "content_type": "image/png",   # jpeg, png, webp, gif, heic or heif
+        "content_type": "image/png",   # jpeg, png, webp, gif, heic, heif;
+                                       # or video/mp4, video/quicktime, video/webm
+                                       # (videos only for activity/assessment)
         "size": 70389,                 # exact bytes; the upload must match
+                                       # (max MAX_UPLOAD_BYTES for images,
+                                       # MAX_VIDEO_UPLOAD_BYTES for videos)
         "expires_in": 3600,
         "purpose": "activity",         # activity|assessment|payment|student|guardian|general
         "class_id": 12,                # required for activity, assessment, payment
@@ -160,7 +164,9 @@ class UploadView(APIView):
     # signed, expiring token in that URL is the only upload capability: it
     # names one key and, like R2's signed headers, its type and size.
     permission_classes = [HasValidUploadToken]
-    
+
+    CHUNK_BYTES = 1024 * 1024
+
     def put(self, request, file_key):
         """Handle file upload via PUT request."""
         payload = read_upload_token(request.query_params.get("token"), file_key) or {}
@@ -170,11 +176,14 @@ class UploadView(APIView):
                 {'error': 'Content-Type does not match the upload URL.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if "len" in payload and len(request.body) != payload["len"]:
-            return Response(
-                {'error': 'File size does not match the upload URL.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        expected_len = payload.get("len")
+        size_mismatch = Response(
+            {'error': 'File size does not match the upload URL.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+        declared_len = request.META.get("CONTENT_LENGTH") or ""
+        if expected_len is not None and declared_len.isdigit() and int(declared_len) != expected_len:
+            return size_mismatch
 
         try:
             safe_file_key = validate_file_key(file_key)
@@ -190,9 +199,19 @@ class UploadView(APIView):
 
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
+            # Stream to disk instead of request.body: videos can be hundreds
+            # of MB, and request.body is capped by DATA_UPLOAD_MAX_MEMORY_SIZE.
+            written = 0
             try:
                 with open(file_path, 'wb') as f:
-                    f.write(request.body)
+                    while True:
+                        chunk = request._request.read(self.CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if expected_len is not None and written > expected_len:
+                            break
+                        f.write(chunk)
             except OSError as exc:
                 remove_partial_file(file_path)
                 if exc.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -202,6 +221,10 @@ class UploadView(APIView):
                         status=status.HTTP_507_INSUFFICIENT_STORAGE,
                     )
                 raise
+
+            if expected_len is not None and written != expected_len:
+                remove_partial_file(file_path)
+                return size_mismatch
 
             return Response(status=status.HTTP_204_NO_CONTENT)
 

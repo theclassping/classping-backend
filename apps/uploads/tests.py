@@ -670,3 +670,110 @@ class PresignRedisOutageTests(TestCase):
                 format="json",
             )
         self.assertEqual(response.status_code, 503)
+
+
+class VideoUploadTests(SimpleTestCase):
+    """Videos: activity/assessment only, own size limit, never downloaded by the API."""
+
+    def _presign(self, content_type, size, category):
+        from apps.uploads.services.media import MediaService
+        with override_settings(SITE_URL="http://testserver"), \
+                patch.object(MediaService, "_redis", return_value=None), \
+                patch("apps.uploads.tracking.record_presigned"), \
+                patch("apps.uploads.usage.ensure_capacity"), \
+                patch("apps.uploads.services.media.transaction.atomic"):
+            class_id = None if category == "general" else 12
+            result = MediaService.generate_presign_url(
+                "clip.mp4", content_type, size=size, user_id=1,
+                location=MediaLocation(3, class_id, category),
+            )
+        MediaService._pending_uploads.pop(result["file_key"], None)
+        return result
+
+    def test_activity_video_presign_uses_video_extension(self):
+        result = self._presign("video/mp4", 80 * 1024 * 1024, "activities")
+        self.assertRegex(result["file_key"], r"^branch_3/class_12/activities/[0-9a-f]{32}\.mp4$")
+        self.assertEqual(self._presign("video/quicktime", 10, "assessments")["file_key"][-4:], ".mov")
+
+    def test_video_is_rejected_outside_activities_and_assessments(self):
+        from apps.uploads.services.media import MediaInputError
+        with self.assertRaisesMessage(MediaInputError, "Videos can only be uploaded"):
+            self._presign("video/mp4", 10, "general")
+
+    def test_video_limit_is_separate_from_image_limit(self):
+        from apps.uploads.services.media import FileTooLargeError
+        with override_settings(MAX_UPLOAD_BYTES=10 * 1024 * 1024, MAX_VIDEO_UPLOAD_BYTES=100 * 1024 * 1024):
+            self._presign("video/mp4", 100 * 1024 * 1024, "activities")
+            with self.assertRaisesMessage(FileTooLargeError, "Maximum size is 100 MB"):
+                self._presign("video/mp4", 100 * 1024 * 1024 + 1, "activities")
+            with self.assertRaisesMessage(FileTooLargeError, "Maximum size is 10 MB"):
+                self._presign("image/jpeg", 11 * 1024 * 1024, "activities")
+
+    def test_presign_serializer_applies_limit_by_content_type(self):
+        from apps.uploads.serializers import PresignUrlSerializer
+        base = {"filename": "a", "size": 50 * 1024 * 1024, "purpose": "activity", "class_id": 12}
+        with override_settings(MAX_UPLOAD_BYTES=10 * 1024 * 1024, MAX_VIDEO_UPLOAD_BYTES=100 * 1024 * 1024):
+            video = PresignUrlSerializer(data={**base, "content_type": "video/mp4"})
+            image = PresignUrlSerializer(data={**base, "content_type": "image/jpeg"})
+            self.assertTrue(video.is_valid(), video.errors)
+            self.assertFalse(image.is_valid())
+            self.assertIn("size", image.errors)
+
+    @patch("apps.uploads.services.media.get_storage")
+    def test_r2_video_is_described_from_head_only(self, storage):
+        from apps.uploads.services.media import MediaService
+        client = storage.return_value.client
+        client.head_object.return_value = {"ContentType": "video/mp4", "ContentLength": 90 * 1024 * 1024}
+        storage.return_value.bucket_name = "bucket"
+        pending = {"user_id": "1", "content_type": "video/mp4", "category": "activities", "filename": "clip.mp4"}
+        with override_settings(STORAGE_TYPE="r2", MAX_VIDEO_UPLOAD_BYTES=100 * 1024 * 1024):
+            metadata = MediaService._describe_object("branch_3/class_12/activities/clip.mp4", pending)
+        client.get_object.assert_not_called()
+        self.assertEqual(metadata["media_type"], "video")
+        self.assertEqual(metadata["size"], 90 * 1024 * 1024)
+        self.assertEqual((metadata["width"], metadata["height"]), (0, 0))
+
+    @patch("apps.uploads.services.media.get_storage")
+    def test_oversized_r2_video_is_deleted(self, storage):
+        from apps.uploads.services.media import FileTooLargeError, MediaService
+        client = storage.return_value.client
+        client.head_object.return_value = {"ContentType": "video/mp4", "ContentLength": 101 * 1024 * 1024}
+        pending = {"user_id": "1", "content_type": "video/mp4", "category": "activities"}
+        with override_settings(STORAGE_TYPE="r2", MAX_VIDEO_UPLOAD_BYTES=100 * 1024 * 1024):
+            with self.assertRaises(FileTooLargeError):
+                MediaService._describe_object("branch_3/class_12/activities/big.mp4", pending)
+        client.get_object.assert_not_called()
+        storage.return_value.delete_object.assert_called_once_with("branch_3/class_12/activities/big.mp4")
+
+    @patch("apps.uploads.services.media.get_storage")
+    def test_video_pending_for_other_category_is_deleted(self, storage):
+        from apps.uploads.services.media import MediaInputError, MediaService
+        client = storage.return_value.client
+        client.head_object.return_value = {"ContentType": "video/mp4", "ContentLength": 10}
+        with override_settings(STORAGE_TYPE="r2"):
+            with self.assertRaisesMessage(MediaInputError, "Videos can only be uploaded"):
+                MediaService._describe_object("branch_3/students/x.mp4", {"user_id": "1", "category": "students"})
+        storage.return_value.delete_object.assert_called_once_with("branch_3/students/x.mp4")
+
+    def test_media_type_of_new_and_legacy_rows(self):
+        from apps.uploads.utils import media_type_of
+        self.assertIsNone(media_type_of(None))
+        self.assertEqual(media_type_of({"id": "a.mp4", "media_type": "video"}), "video")
+        self.assertEqual(media_type_of({"id": "a.mov", "content_type": "video/quicktime"}), "video")
+        self.assertEqual(media_type_of({"id": "a.jpg", "content_type": "image/jpeg"}), "image")
+        self.assertEqual(media_type_of({"id": "a", "metadata": {"mime_type": "video/mp4"}}), "video")
+        self.assertEqual(media_type_of('{"id": "a.png"}'), "image")
+
+
+class LocalStreamingUploadTests(SimpleTestCase):
+    def test_local_upload_larger_than_django_body_limit_is_streamed(self):
+        data = b"v" * (3 * 1024 * 1024)  # above Django's 2.5 MB request.body cap
+        client = APIClient()
+        with TemporaryDirectory() as tmpdir:
+            with override_settings(MEDIA_ROOT=tmpdir, SITE_URL="http://testserver"):
+                url = LocalStorage().generate_presigned_url(
+                    "videos/clip.mp4", expires_in=60, content_type="video/mp4", content_length=len(data),
+                ).replace("http://testserver", "")
+                response = client.generic("PUT", url, data=data, content_type="video/mp4")
+                self.assertEqual(response.status_code, 204)
+                self.assertEqual(os.path.getsize(os.path.join(tmpdir, "videos", "clip.mp4")), len(data))
