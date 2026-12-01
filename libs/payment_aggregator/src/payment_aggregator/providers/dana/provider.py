@@ -168,6 +168,11 @@ class DanaProvider(BaseProvider):
         ack = constants.ACK_TRANSFER_NOTIFY if event == "disbursement" else constants.ACK_FINISH_NOTIFY
         return dict(ack), {"X-TIMESTAMP": signing.timestamp()}
 
+    def callback_error_reply(self, event):
+        if event != "payment":
+            return None
+        return dict(constants.ERROR_FINISH_NOTIFY), {"X-TIMESTAMP": signing.timestamp()}
+
     # --- payout: Disbursement to Bank -------------------------------------
 
     def transfer_balance(self, request):

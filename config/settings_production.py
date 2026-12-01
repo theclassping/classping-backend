@@ -3,6 +3,8 @@ from .settings import *  # noqa: F403
 
 if DEBUG:
     raise ImproperlyConfigured("Production settings require DJANGO_DEBUG=False.")
+if SIMULATE_PAYMENT_CALLBACK_ERROR:  # noqa: F405
+    raise ImproperlyConfigured("SIMULATE_PAYMENT_CALLBACK_ERROR is for UAT only.")
 
 CSRF_TRUSTED_ORIGINS = [
     value.strip()

@@ -113,6 +113,22 @@ def callback_reply(provider, event, default, result=None):
     return WebhookReply(body, headers)
 
 
+def callback_error_reply(provider, event):
+    """The reply to a provider notification we failed to process (HTTP 500,
+    in the provider's error format so it retries), or None for Django's own
+    500."""
+    from apps.core.webhooks import WebhookReply
+
+    try:
+        reply = PaymentAggregator.using(provider).callback_error_reply(event)
+    except ProviderNotConfigured:
+        reply = None
+    if reply is None:
+        return None
+    body, headers = reply
+    return WebhookReply(body, headers, status=500)
+
+
 def _known_names():
     # Builders plus providers installed directly (tests).
     return list(dict.fromkeys(list(providers.names()) + list(_aggregators)))

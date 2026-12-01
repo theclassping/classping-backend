@@ -330,3 +330,8 @@ class BaseProvider(abc.ABC):
         any 2xx reply is fine. ``result`` is the parsed BillingResult /
         TransferResult, for providers that echo an id from the notification."""
         return None
+
+    def callback_error_reply(self, event: str) -> Optional[Tuple[Dict[str, Any], Dict[str, str]]]:
+        """(body, headers) the provider requires when a notification could
+        not be processed (it will retry), or None when any 5xx reply is fine."""
+        return None

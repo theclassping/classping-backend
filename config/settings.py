@@ -295,6 +295,12 @@ LOGGING = {
 # in flight; keep the old provider's credentials until they are all closed.
 PAYMENT_PROVIDER = os.environ.get("PAYMENT_PROVIDER", "dana").strip().lower()
 
+# UAT only: fail every verified payment notification as if processing crashed
+# (DANA: reply 5005601 so DANA retries). Never set in production.
+SIMULATE_PAYMENT_CALLBACK_ERROR = os.environ.get("SIMULATE_PAYMENT_CALLBACK_ERROR", "").strip().lower() in (
+    "1", "true", "yes",
+)
+
 # Password changes invalidate access and refresh tokens from every login.
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=10),

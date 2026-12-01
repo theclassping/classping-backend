@@ -31,7 +31,7 @@ from apps.core.phone import InvalidPhoneNumber, normalize_phone
 from apps.core.webhooks import InvalidWebhook
 from apps.payment_aggregator import PaymentAggregator
 from plan_subscriptions import entitlements
-from apps.payment_aggregator.aggregator import callback_reply, parse_callback
+from apps.payment_aggregator.aggregator import callback_error_reply, callback_reply, parse_callback
 from payment_aggregator import exceptions as provider_errors
 from payment_aggregator.base import (
     BillingRequest,
@@ -401,7 +401,18 @@ def handle_payment_callback(raw_body, headers, provider=None, request_path=""):
     except (provider_errors.InvalidCallback, provider_errors.ProviderNotConfigured) as error:
         logger.warning("Rejected payment callback: %s", error)
         raise InvalidWebhook() from error
-    status = _apply_payment_callback(provider, billing)
+    try:
+        if settings.SIMULATE_PAYMENT_CALLBACK_ERROR:
+            raise RuntimeError("Simulated payment callback error (SIMULATE_PAYMENT_CALLBACK_ERROR)")
+        status = _apply_payment_callback(provider, billing)
+    except Exception:
+        # The checkout stays pending: the provider retries the notification
+        # and the expiry job's status check settles it otherwise.
+        logger.exception("Payment callback %s / %s failed", billing.reference_no, billing.provider_trx_id)
+        reply = callback_error_reply(provider, "payment")
+        if reply is None:
+            raise
+        return reply
     return callback_reply(provider, "payment", {"status": status}, result=billing)
 
 
