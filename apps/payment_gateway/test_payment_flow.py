@@ -703,6 +703,27 @@ class DanaCallbackTests(CheckoutFixtureMixin, TestCase):
         self.checkout_row.refresh_from_db()
         self.assertEqual(self.checkout_row.status, GatewayPayment.Status.PENDING)
 
+    def test_processing_error_replies_5005601_and_keeps_checkout_pending(self):
+        with mock.patch.object(services, "apply_billing_result", side_effect=RuntimeError("db down")):
+            response = self.post(GENERIC_WEBHOOK_URL)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"responseCode": "5005601", "responseMessage": "Internal Server Error"})
+        self.assertRegex(response["X-TIMESTAMP"], r"\+07:00$")
+        self.checkout_row.refresh_from_db()
+        self.assertEqual(self.checkout_row.status, GatewayPayment.Status.PENDING)
+
+    @override_settings(SIMULATE_PAYMENT_CALLBACK_ERROR=True)
+    def test_simulated_error_replies_5005601_then_retry_settles(self):
+        response = self.post(GENERIC_WEBHOOK_URL)
+        self.assertEqual(response.json()["responseCode"], "5005601")
+        self.checkout_row.refresh_from_db()
+        self.assertEqual(self.checkout_row.status, GatewayPayment.Status.PENDING)
+        with override_settings(SIMULATE_PAYMENT_CALLBACK_ERROR=False):
+            response = self.post(GENERIC_WEBHOOK_URL)
+        self.assertEqual(response.json()["responseCode"], "2005600")
+        self.checkout_row.refresh_from_db()
+        self.assertEqual(self.checkout_row.status, GatewayPayment.Status.PAID)
+
     def test_unknown_order_is_acknowledged_so_dana_stops_retrying(self):
         GatewayPayment.objects.filter(pk=self.checkout_row.pk).update(payment_no="PAY-OTHER", provider_trx_id="X")
         response = self.post(GENERIC_WEBHOOK_URL)

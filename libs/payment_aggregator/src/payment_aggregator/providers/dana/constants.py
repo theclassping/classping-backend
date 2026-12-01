@@ -180,6 +180,8 @@ ACCOUNT_NAME_MAX = 64
 # Acknowledgements we send back to DANA's notifications.
 ACK_FINISH_NOTIFY = {"responseCode": "2005600", "responseMessage": "Successful"}
 ACK_TRANSFER_NOTIFY = {"responseCode": "2004300", "responseMessage": "Successful"}
+# Finish Notify we could not process: DANA keeps the order pending and retries.
+ERROR_FINISH_NOTIFY = {"responseCode": "5005601", "responseMessage": "Internal Server Error"}
 
 # latestTransactionStatus. "02" = paying, payment is success (DANA: mark Success).
 STATUS_PAID = ("00", "02")

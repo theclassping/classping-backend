@@ -82,6 +82,10 @@ class PaymentAggregator:
         """(body, headers) the provider requires in reply to a notification, or None."""
         return self.provider.callback_reply(event, result=result)
 
+    def callback_error_reply(self, event):
+        """(body, headers) the provider requires when a notification failed, or None."""
+        return self.provider.callback_error_reply(event)
+
     # --- settlement ------------------------------------------------------
 
     def settlement_via_file(self):
