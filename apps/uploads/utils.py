@@ -5,7 +5,23 @@ Provides mixin and helper methods for accessing media URLs.
 import json
 from typing import Optional, Dict, Any
 
-from apps.uploads.services.media import MediaService
+from apps.uploads.services.media import MediaService, media_type_for
+
+
+def media_type_of(media_field_value: Any) -> Optional[str]:
+    """
+    "image" or "video" for a stored media field, None when it is empty.
+
+    Older rows have no media_type, so it is derived from the stored content
+    type (top-level content_type, or mime_type nested under "metadata").
+    """
+    data = MediaFieldMixin._parse_media_data(media_field_value)
+    if not data:
+        return None
+    if data.get("media_type") in ("image", "video"):
+        return data["media_type"]
+    content_type = data.get("content_type") or (data.get("metadata") or {}).get("mime_type")
+    return media_type_for(content_type)
 
 
 class MediaFieldMixin:

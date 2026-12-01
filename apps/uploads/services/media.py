@@ -23,8 +23,8 @@ from apps.uploads.storage import get_storage, validate_file_key
 
 logger = logging.getLogger(__name__)
 
-# Only images may be uploaded through the API. The value is the extension
-# used for the stored key, so the client's filename never picks it.
+# Image types accepted by the API. The value is the extension used for the
+# stored key, so the client's filename never picks it.
 ALLOWED_IMAGE_TYPES = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -33,6 +33,28 @@ ALLOWED_IMAGE_TYPES = {
     "image/heic": ".heic",
     "image/heif": ".heif",
 }
+
+# Videos are accepted only as documentation for activities and assessments,
+# and have their own, larger size limit (settings.MAX_VIDEO_UPLOAD_BYTES).
+ALLOWED_VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+}
+VIDEO_CATEGORIES = frozenset({"activities", "assessments"})
+
+ALLOWED_UPLOAD_TYPES = {**ALLOWED_IMAGE_TYPES, **ALLOWED_VIDEO_TYPES}
+
+
+def media_type_for(content_type: Optional[str]) -> str:
+    """"video" for video content types, otherwise "image" (incl. legacy rows)."""
+    return "video" if (content_type or "").startswith("video/") else "image"
+
+
+def max_upload_bytes_for(content_type: Optional[str]) -> int:
+    if media_type_for(content_type) == "video":
+        return settings.MAX_VIDEO_UPLOAD_BYTES
+    return settings.MAX_UPLOAD_BYTES
 
 
 def remove_partial_file(path: str) -> None:
@@ -178,12 +200,14 @@ class MediaService:
                 "content_type": "image/jpeg"
             }
         """
-        if content_type not in ALLOWED_IMAGE_TYPES:
+        if content_type not in ALLOWED_UPLOAD_TYPES:
             raise MediaInputError("Unsupported file type.")
-        cls._check_file_size(size)
+        if content_type in ALLOWED_VIDEO_TYPES and location.category not in VIDEO_CATEGORIES:
+            raise MediaInputError("Videos can only be uploaded for activities and assessments.")
+        cls._check_file_size(size, content_type)
 
         storage = get_storage()
-        extension = ALLOWED_IMAGE_TYPES[content_type]
+        extension = ALLOWED_UPLOAD_TYPES[content_type]
         file_key = build_key_for_location(location, extension)
 
         # The pending entry is what lets the user attach the file, so the URL
@@ -467,8 +491,8 @@ class MediaService:
         raise FileNotFoundError("File not found.")
 
     @classmethod
-    def _check_file_size(cls, file_size: int) -> None:
-        limit = settings.MAX_UPLOAD_BYTES
+    def _check_file_size(cls, file_size: int, content_type: Optional[str] = None) -> None:
+        limit = max_upload_bytes_for(content_type)
         if file_size > limit:
             raise FileTooLargeError(
                 f"File is too large. Maximum size is {limit // (1024 * 1024)} MB."
@@ -499,10 +523,18 @@ class MediaService:
             storage_type = "local"
 
         if pending:
-            if content_type not in ALLOWED_IMAGE_TYPES:
+            if content_type not in ALLOWED_UPLOAD_TYPES:
                 cls._reject_upload(key, MediaInputError("Unsupported file type."))
+            if (
+                content_type in ALLOWED_VIDEO_TYPES
+                and pending.get("category")
+                and pending["category"] not in VIDEO_CATEGORIES
+            ):
+                cls._reject_upload(
+                    key, MediaInputError("Videos can only be uploaded for activities and assessments.")
+                )
             try:
-                cls._check_file_size(file_size)
+                cls._check_file_size(file_size, content_type)
             except FileTooLargeError as error:
                 cls._reject_upload(key, error)
 
@@ -512,6 +544,7 @@ class MediaService:
             "object_key": key,
             "filename": (pending or {}).get("filename") or key.split("/")[-1],
             "content_type": content_type,
+            "media_type": media_type_for(content_type),
             "size": file_size,
             "width": width,
             "height": height,
@@ -532,7 +565,13 @@ class MediaService:
         content_type = response.get("ContentType", "application/octet-stream")
         file_size = response.get("ContentLength", 0)
         # Don't download anything from an upload that is about to be rejected.
-        if enforce and (content_type not in ALLOWED_IMAGE_TYPES or file_size > settings.MAX_UPLOAD_BYTES):
+        if enforce and (
+            content_type not in ALLOWED_UPLOAD_TYPES or file_size > max_upload_bytes_for(content_type)
+        ):
+            return content_type, file_size, 0, 0
+        # Only images have a header Pillow can size; never pull bytes of a video
+        # (or anything else) into the worker.
+        if not content_type.startswith("image/"):
             return content_type, file_size, 0, 0
 
         # Image headers sit at the start of the file, so fetch only that part
@@ -558,8 +597,11 @@ class MediaService:
 
         # Local uploads were checked against the signed type when they were PUT.
         content_type = (pending or {}).get("content_type") or mimetypes.guess_type(file_path)[0]
-        width, height = cls._get_image_dimensions(file_path)
-        return content_type or "application/octet-stream", os.path.getsize(file_path), width, height
+        content_type = content_type or "application/octet-stream"
+        width, height = 0, 0
+        if content_type.startswith("image/"):
+            width, height = cls._get_image_dimensions(file_path)
+        return content_type, os.path.getsize(file_path), width, height
 
     @classmethod
     def store_local_file(
@@ -578,7 +620,8 @@ class MediaService:
         import shutil
 
         file_size = os.path.getsize(file_path)
-        cls._check_file_size(file_size)
+        content_type = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        cls._check_file_size(file_size, content_type)
 
         object_key = validate_file_key(object_key)
         dest_path = os.path.join(settings.MEDIA_ROOT, object_key)
@@ -596,7 +639,8 @@ class MediaService:
             "storage": "local",
             "object_key": object_key,
             "filename": filename,
-            "content_type": content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream",
+            "content_type": content_type,
+            "media_type": media_type_for(content_type),
             "size": file_size,
             "width": width,
             "height": height,

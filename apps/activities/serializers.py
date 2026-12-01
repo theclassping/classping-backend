@@ -7,7 +7,7 @@ from apps.classes.models import Class, ClassTeacher
 from apps.students.models import Student
 from apps.uploads.services.media import MediaService
 from apps.uploads.serializers import resolve_image_input
-from apps.uploads.utils import MediaFieldMixin
+from apps.uploads.utils import MediaFieldMixin, media_type_of
 
 from .models import (
     Activity,
@@ -61,6 +61,8 @@ class ActivityImageSerializer(serializers.ModelSerializer):
     )
 
     image_url = serializers.SerializerMethodField()
+    # "image" or "video"; image_data/image_url hold either kind.
+    media_type = serializers.SerializerMethodField()
 
     class Meta:
         model = ActivityImage
@@ -71,6 +73,7 @@ class ActivityImageSerializer(serializers.ModelSerializer):
             "student_id",
             "image_data",
             "image_url",
+            "media_type",
             "caption",
             "position",
             "created_at",
@@ -80,9 +83,13 @@ class ActivityImageSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "image_url",
+            "media_type",
             "created_at",
             "updated_at",
         ]
+
+    def get_media_type(self, obj):
+        return media_type_of(obj.image_data)
     
     def validate(self, attrs):
         """
@@ -134,6 +141,7 @@ class ActivityImageNestedSerializer(serializers.ModelSerializer):
     )
 
     image_url = serializers.SerializerMethodField()
+    media_type = serializers.SerializerMethodField()
 
     # Rails-like nested attributes destroy flag.
     _destroy = serializers.BooleanField(
@@ -149,6 +157,7 @@ class ActivityImageNestedSerializer(serializers.ModelSerializer):
             "student_id",
             "image_data",
             "image_url",
+            "media_type",
             "caption",
             "position",
             "client_id",
@@ -163,6 +172,9 @@ class ActivityImageNestedSerializer(serializers.ModelSerializer):
 
     def get_image_url(self, obj):
         return ActivityImageSerializer.get_image_url(self, obj)
+
+    def get_media_type(self, obj):
+        return media_type_of(obj.image_data)
 
     def validate(self, attrs):
         """

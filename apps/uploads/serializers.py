@@ -1,7 +1,6 @@
 """
 Serializers for media uploads and responses.
 """
-from django.conf import settings
 from rest_framework import serializers
 
 import logging
@@ -11,10 +10,11 @@ from rest_framework.exceptions import APIException
 
 from apps.uploads.paths import PURPOSE_CATEGORIES
 from apps.uploads.services.media import (
-    ALLOWED_IMAGE_TYPES,
+    ALLOWED_UPLOAD_TYPES,
     MediaInputError,
     MediaService,
     UploadStoreUnavailable,
+    max_upload_bytes_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,8 +74,13 @@ class PresignUrlSerializer(serializers.Serializer):
     """Serializer for presign URL request."""
     filename = serializers.CharField(max_length=255)
     content_type = serializers.ChoiceField(
-        choices=sorted(ALLOWED_IMAGE_TYPES),
-        error_messages={"invalid_choice": "Unsupported file type. Upload a JPEG, PNG, WebP, GIF or HEIC image."},
+        choices=sorted(ALLOWED_UPLOAD_TYPES),
+        error_messages={
+            "invalid_choice": (
+                "Unsupported file type. Upload a JPEG, PNG, WebP, GIF or HEIC image, "
+                "or an MP4, MOV or WebM video."
+            ),
+        },
     )
     # Exact byte size of the file; the upload URL is signed for it.
     size = serializers.IntegerField(min_value=1)
@@ -86,7 +91,8 @@ class PresignUrlSerializer(serializers.Serializer):
     branch_id = serializers.IntegerField(min_value=1, required=False)
 
     def validate_size(self, value):
-        limit = settings.MAX_UPLOAD_BYTES
+        # Videos have a larger limit than images.
+        limit = max_upload_bytes_for(self.initial_data.get("content_type"))
         if value > limit:
             raise serializers.ValidationError(
                 f"File is too large. Maximum size is {limit // (1024 * 1024)} MB."
