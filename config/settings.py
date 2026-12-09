@@ -50,6 +50,9 @@ ALLOWED_HOSTS = os.environ.get(
 
 AUTH_USER_MODEL = "users.User"
 
+# Log in with email or phone number (apps/users/backends.py).
+AUTHENTICATION_BACKENDS = ["apps.users.backends.EmailOrPhoneBackend"]
+
 # Application definition
 
 INSTALLED_APPS = [

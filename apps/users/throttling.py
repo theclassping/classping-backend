@@ -9,11 +9,23 @@ from functools import wraps
 from django.http import HttpResponse
 from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 
+from apps.core.phone import InvalidPhoneNumber, normalize_phone
+
 
 def _submitted_email(request):
+    """The account identifier: an email, or a normalized phone number for phone logins."""
     # DRF requests expose parsed bodies as .data; Django form views use .POST.
     data = getattr(request, "data", None) or request.POST
-    return str(data.get("email") or data.get("username") or "").strip().lower()
+    ident = str(
+        data.get("email") or data.get("username") or data.get("phone_number") or ""
+    ).strip().lower()
+    if ident and "@" not in ident:
+        try:
+            # One counter per phone, however it is written (0812..., +62 812...).
+            return normalize_phone(ident)
+        except InvalidPhoneNumber:
+            pass
+    return ident
 
 
 class IPRateThrottle(SimpleRateThrottle):

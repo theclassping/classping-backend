@@ -97,7 +97,7 @@ def login_view(request):
             request,
             "admin_web/login.html",
             {
-                "error": "Invalid email or password.",
+                "error": "Invalid email, phone number or password.",
                 "email": email,
             },
         )
