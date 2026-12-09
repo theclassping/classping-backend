@@ -8,6 +8,7 @@ from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.tokens import RefreshToken
+from apps.core.phone import InvalidPhoneNumber, normalize_phone
 from apps.guardians.models import Guardian
 from apps.students.models import Student
 from .role_policy import check_account_management
@@ -46,7 +47,19 @@ class LoginTokenSerializer(TokenObtainPairSerializer):
         token["sid"] = token["jti"]
         return token
     
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Send either email or phone_number with the password.
+        self.fields[self.username_field].required = False
+        self.fields["phone_number"] = serializers.CharField(write_only=True, required=False)
+
     def validate(self, attrs):
+        email = (attrs.get(self.username_field) or "").strip()
+        phone = (attrs.pop("phone_number", "") or "").strip()
+        if bool(email) == bool(phone):
+            raise serializers.ValidationError("Provide either email or phone_number.")
+        # EmailOrPhoneBackend treats an identifier without "@" as a phone number.
+        attrs[self.username_field] = email or phone
         data = super().validate(attrs)
         data["user"] = self.get_user(self.user)
         return data
@@ -85,6 +98,26 @@ class LoginTokenSerializer(TokenObtainPairSerializer):
         return data
 
 
+class PhoneNumberFieldMixin(serializers.Serializer):
+    """Writable users.phone_number: normalized, unique, blank clears it."""
+
+    phone_number = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=30)
+
+    def validate_phone_number(self, value):
+        if not value:
+            return None
+        try:
+            phone = normalize_phone(value)
+        except InvalidPhoneNumber:
+            raise serializers.ValidationError("Enter a valid phone number.")
+        others = User.objects.filter(phone_number=phone)
+        if self.instance is not None:
+            others = others.exclude(pk=self.instance.pk)
+        if others.exists():
+            raise serializers.ValidationError("A user with this phone number already exists.")
+        return phone
+
+
 class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.ReadOnlyField()
 
@@ -93,6 +126,7 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "email",
+            "phone_number",
             "first_name",
             "last_name",
             "full_name",
@@ -109,7 +143,7 @@ class UserSerializer(serializers.ModelSerializer):
         ]
 
 
-class UserCreateSerializer(serializers.ModelSerializer):
+class UserCreateSerializer(PhoneNumberFieldMixin, serializers.ModelSerializer):
     student_id = serializers.PrimaryKeyRelatedField(
         queryset=Student.objects.all(),
         required=False, write_only=True,
@@ -124,6 +158,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             "email",
+            "phone_number",
             "password",
             "first_name",
             "last_name",
@@ -183,17 +218,20 @@ class UserCreateSerializer(serializers.ModelSerializer):
             self.staff_serializer.save(user=user)
         if student is not None:
             from apps.students.models import StudentGuardian
-            guardian = Guardian.objects.create(user=user, name=user.full_name, email=user.email)
+            guardian = Guardian.objects.create(
+                user=user, name=user.full_name, email=user.email, phone_number=user.phone_number,
+            )
             StudentGuardian.objects.create(student=student, guardian=guardian, relationship="other")
 
         return user
 
 
-class UserUpdateSerializer(serializers.ModelSerializer):
+class UserUpdateSerializer(PhoneNumberFieldMixin, serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
             "email",
+            "phone_number",
             "first_name",
             "last_name",
             "role",
@@ -213,11 +251,12 @@ class UserUpdateSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         user = super().update(instance, validated_data)
-        if "email" in validated_data:
-            guardian = getattr(user, "guardian", None)
-            if guardian:
-                guardian.email = user.email
-                guardian.save(update_fields=["email", "updated_at"])
+        synced = [name for name in ("email", "phone_number") if name in validated_data]
+        guardian = getattr(user, "guardian", None) if synced else None
+        if guardian:
+            for name in synced:
+                setattr(guardian, name, getattr(user, name))
+            guardian.save(update_fields=[*synced, "updated_at"])
         return user
 
 class LogoutSerializer(serializers.Serializer):

@@ -2,6 +2,8 @@ from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
 from django.db import models, router, transaction
 from django.utils import timezone
 
+from apps.core.phone import normalize_phone
+
 from .managers import UserManager
 
 
@@ -37,6 +39,14 @@ class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(
         unique=True,
         db_index=True,
+    )
+
+    # Alternative login identifier, stored normalized (6281234567890).
+    phone_number = models.CharField(
+        max_length=15,
+        unique=True,
+        null=True,
+        blank=True,
     )
 
     first_name = models.CharField(
@@ -77,6 +87,8 @@ class User(AbstractBaseUser, PermissionsMixin):
         Keeping this here also covers admin forms and management commands.
         Password writes must use save(), rather than QuerySet.update().
         """
+        # Normalize so "0812..." and "+62 812..." are one login; blank stays NULL (unique).
+        self.phone_number = normalize_phone(self.phone_number) if self.phone_number else None
         using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
         update_fields = kwargs.get("update_fields")
         checks_password = update_fields is None or "password" in update_fields
