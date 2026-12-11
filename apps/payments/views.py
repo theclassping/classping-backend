@@ -1,4 +1,4 @@
-from apps.core.access import ScopedQuerysetMixin
+from apps.core.access import ScopedQuerysetMixin, get_finance_staff
 from rest_framework import permissions, serializers, status
 from rest_framework import viewsets
 from rest_framework.exceptions import PermissionDenied
@@ -68,7 +68,7 @@ class PaymentViewSet(ScopedQuerysetMixin, viewsets.ModelViewSet):
             and not self._can_verify_payment(staff)
         ):
             raise PermissionDenied(
-                "Only staff members can verify or reject payments."
+                "Only the branch principal, an officer or an admin can verify or reject payments."
             )
 
         with transaction.atomic():
@@ -83,12 +83,14 @@ class PaymentViewSet(ScopedQuerysetMixin, viewsets.ModelViewSet):
         new_status = serializer.validated_data.get("status")
         staff = getattr(self.request.user, "staff", None)
 
+        # A verified payment settles its invoice; changing it afterwards
+        # (amount, invoice, status) is a verification decision too.
         if (
             new_status in [Payment.Status.COMPLETED, Payment.Status.REJECTED]
-            and not self._can_verify_payment(staff)
-        ):
+            or payment.status in [Payment.Status.COMPLETED, Payment.Status.REJECTED]
+        ) and not self._can_verify_payment(staff):
             raise PermissionDenied(
-                "Only staff members can verify or reject payments."
+                "Only the branch principal, an officer or an admin can verify or reject payments."
             )
 
         with transaction.atomic():
@@ -106,10 +108,13 @@ class PaymentViewSet(ScopedQuerysetMixin, viewsets.ModelViewSet):
         super().perform_destroy(instance)
 
     def _can_verify_payment(self, staff):
+        # Same rule as gateway cancel/refund: admins, or the branch principal
+        # or officer. Teachers and other staff profiles cannot mark money as
+        # received.
         return (
             self.request.user.is_superuser
             or str(self.request.user.role).lower() == User.Role.ADMIN.lower()
-            or staff is not None
+            or get_finance_staff(self.request.user) is not None
         )
 
     def _sync_payment_invoice(self, payment, staff):

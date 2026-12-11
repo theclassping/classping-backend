@@ -53,7 +53,7 @@ Tests run tasks inline (`CELERY_TASK_ALWAYS_EAGER`) and need no Redis or worker.
 
 ## Tech Stack
 
-* Python 3.9+
+* Python 3.12+ (Django 5.2 needs 3.10 or newer)
 * Django
 * Django REST Framework
 * PostgreSQL
@@ -101,7 +101,7 @@ Follow these steps to run ClassPing Backend locally.
 
 Make sure you have the following installed:
 
-* Python 3.9 or higher
+* Python 3.12 or higher
 * PostgreSQL
 * Git
 

@@ -11,7 +11,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.core.phone import InvalidPhoneNumber, normalize_phone
 from apps.guardians.models import Guardian
 from apps.students.models import Student
-from .role_policy import check_account_management
+from .role_policy import (
+    check_account_management,
+    check_parent_login_change,
+    check_staff_account_change,
+)
 from .models import RevokedTokenSession
 
 User = get_user_model()
@@ -247,6 +251,15 @@ class UserUpdateSerializer(PhoneNumberFieldMixin, serializers.ModelSerializer):
                 )
         else:
             check_account_management(actor, self.instance, attrs.get("role"))
+            changed = {
+                field for field, value in attrs.items()
+                if getattr(self.instance, field) != value
+            }
+            if changed & {"email", "is_active"}:
+                check_parent_login_change(actor, self.instance)
+            staff_profile = getattr(self.instance, "staff", None)
+            if str(self.instance.role).upper() in ("STAFF", "TEACHER") or staff_profile:
+                check_staff_account_change(actor, staff_profile, changed)
         return attrs
 
     def update(self, instance, validated_data):

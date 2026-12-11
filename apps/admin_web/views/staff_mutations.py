@@ -2,6 +2,7 @@ from datetime import datetime
 
 from ..views_common import *
 
+@login_required(login_url="admin_web:login")
 def staff_create(request):
     """
     Create a Staff and its associated User account.
@@ -192,6 +193,7 @@ def staff_create(request):
     )
 
 
+@login_required(login_url="admin_web:login")
 def staff_edit(request, pk):
     """
     Edit Staff and its associated User account.
@@ -417,6 +419,7 @@ def staff_edit(request, pk):
     )
 
 
+@login_required(login_url="admin_web:login")
 def staff_deactivate(request, pk):
 
     staff = get_object_or_404(
@@ -453,6 +456,7 @@ def staff_deactivate(request, pk):
     return redirect("admin_web:staff_list")
 
 
+@login_required(login_url="admin_web:login")
 def staff_activate(request, pk):
 
     staff = get_object_or_404(
