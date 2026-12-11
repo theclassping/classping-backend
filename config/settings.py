@@ -240,6 +240,8 @@ REST_FRAMEWORK = {
         "password_change": "5/min",
         "gateway_checkout": "10/min",
         "withdrawal_otp": "5/min",
+        # Each one calls the payment provider.
+        "payout_inquiry": "10/min",
     },
     # Ignore X-Forwarded-For unless production trusts its proxy.
     "NUM_PROXIES": 0,

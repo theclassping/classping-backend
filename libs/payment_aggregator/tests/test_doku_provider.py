@@ -752,3 +752,51 @@ class BalanceAndPingTests(unittest.TestCase):
                 provider, _ = make_doku_provider(FakeResponse(200, {"status": 9, "message": "Unathorized access"}))
                 with self.assertRaises(ProviderAccessDenied):
                     getattr(provider, method)()
+
+
+class AccountInquiryTests(unittest.TestCase):
+    def test_inquiry_only(self):
+        provider, session = make_doku_provider(FakeResponse(200, INQUIRY_OK))
+        result = provider.inquire_account("BCA", "1234512345")
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0]["url"], "https://staging.doku.com/apikirimdoku/cashin/inquiry")
+        body = session.last_json()
+        self.assertEqual(body["senderAmount"], 100000)
+        self.assertEqual(body["beneficiaryAccount"]["number"], "1234512345")
+        self.assertEqual(body["beneficiaryAccount"]["name"], "-")
+        self.assertTrue(body["senderNote"].startswith("INQ-"))
+        self.assertEqual(result.account_name, "BUDI SANTOSO")
+        self.assertEqual(result.bank_code, "BCA")
+
+    def test_name_passed_on_and_never_echoed_back(self):
+        body = {key: value for key, value in INQUIRY_OK.items() if key != "beneficiaryAccount"}
+        provider, session = make_doku_provider(FakeResponse(200, body))
+        result = provider.inquire_account("BCA", "1234512345", account_name="Budi Santoso")
+        self.assertEqual(session.last_json()["beneficiaryAccount"]["name"], "Budi Santoso")
+        self.assertEqual(result.account_name, "")
+        self.assertEqual(result.account_number, "1234512345")
+
+    def test_errors(self):
+        cases = [
+            ({"status": "1", "message": "Transfer Inquiry Decline"}, InvalidDestinationAccount),
+            ({"status": 9, "message": "Unathorized access"}, ProviderAccessDenied),
+            ({"status": 91, "message": "Receiving amount not exceeding minimum limit"}, ProviderRejected),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                provider, _ = make_doku_provider(FakeResponse(200, body))
+                with self.assertRaises(error):
+                    provider.inquire_account("BCA", "1234512345")
+
+    def test_no_answer_is_unavailable(self):
+        provider, _ = make_doku_provider(requests.Timeout("slow"))
+        with self.assertRaises(ProviderUnavailable):
+            provider.inquire_account("BCA", "1234512345")
+
+    def test_needs_credentials_not_sender(self):
+        provider, session = make_doku_provider(FakeResponse(200, INQUIRY_OK), sender_birth_date="")
+        provider.inquire_account("BCA", "1234512345")
+        provider, session = make_doku_provider(payout_agent_key="")
+        with self.assertRaises(ProviderNotConfigured):
+            provider.inquire_account("BCA", "1234512345")
+        self.assertEqual(session.calls, [])

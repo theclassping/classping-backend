@@ -133,6 +133,11 @@ COUNTRY_CODE = "ID"
 CHANNEL_BANK_TRANSFER = "07"
 DEFAULT_SENDER_ID_TYPE = "KTP"
 DEFAULT_BENEFICIARY_CITY = "Jakarta"
+# senderAmount of a standalone inquiry (nothing is remitted). Staging
+# refused Rp10.000 as below its minimum and accepted Rp100.000.
+ACCOUNT_INQUIRY_AMOUNT = 100000
+# beneficiaryAccount.name is mandatory; used when the caller has no name yet.
+INQUIRY_PLACEHOLDER_NAME = "-"
 
 # Response "status" (every endpoint).
 API_OK = 0

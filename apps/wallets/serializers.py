@@ -22,6 +22,11 @@ class WithdrawalPreviewRequestSerializer(serializers.Serializer):
     account_holder_name = serializers.CharField(max_length=100, required=False, default="", trim_whitespace=True)
 
 
+class PayoutAccountInquiryRequestSerializer(serializers.Serializer):
+    bank_code = serializers.CharField(max_length=30)
+    account_number = serializers.RegexField(r"^[0-9]{5,30}$")
+
+
 class OtpResendRequestSerializer(serializers.Serializer):
     otp_reference = serializers.CharField(max_length=64)
 
@@ -78,6 +83,16 @@ class PayoutAccountSerializer(serializers.ModelSerializer):
         model = PayoutAccount
         fields = ["id", "bank_code", "bank_name", "account_number_masked", "account_holder_name", "updated_at"]
         read_only_fields = fields
+
+
+class PayoutAccountInquirySerializer(serializers.Serializer):
+    """Renders services.PayoutAccountCheck. account_holder_name is "" when
+    the provider returns no name (then the user enters it)."""
+
+    bank_code = serializers.CharField()
+    bank_name = serializers.CharField()
+    account_number = serializers.CharField()
+    account_holder_name = serializers.CharField(allow_blank=True)
 
 
 class DestinationSerializer(serializers.Serializer):

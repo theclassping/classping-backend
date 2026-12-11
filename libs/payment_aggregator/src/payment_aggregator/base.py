@@ -202,6 +202,17 @@ class TransferResult:
 
 
 @dataclass(frozen=True)
+class AccountInquiryResult:
+    """A payout account the provider confirmed exists. ``account_name`` is
+    the holder name the bank returned, or "" when the provider gives none."""
+
+    bank_code: str  # Classping bank code
+    account_number: str
+    account_name: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class SettlementLine:
     """One line of a provider settlement file. Amounts are in rupiah."""
 
@@ -296,6 +307,14 @@ class BaseProvider(abc.ABC):
         raise OperationNotSupported("{} has no refund API".format(self.name or "This provider"))
 
     # Payout
+    def inquire_account(self, bank_code: str, account_number: str, account_name: str = "") -> AccountInquiryResult:
+        """Check a payout account with the provider, moving no money.
+
+        Raises InvalidDestinationAccount when the bank rejects the account,
+        InsufficientProviderBalance when the provider checks it against our
+        payout balance, ProviderUnavailable when there is no answer."""
+        raise OperationNotSupported("{} has no account inquiry".format(self.name or "This provider"))
+
     @abc.abstractmethod
     def transfer_balance(self, request: TransferRequest) -> TransferResult:
         ...

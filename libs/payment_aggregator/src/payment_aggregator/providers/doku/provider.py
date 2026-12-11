@@ -7,8 +7,9 @@ import datetime
 import hmac
 import json
 import logging
+from decimal import Decimal
 
-from payment_aggregator.base import BaseProvider, Channel, WithdrawalRules
+from payment_aggregator.base import BaseProvider, Channel, TransferRequest, WithdrawalRules
 from payment_aggregator.exceptions import (
     InvalidCallback,
     ProviderNotConfigured,
@@ -18,6 +19,7 @@ from payment_aggregator.exceptions import (
 from payment_aggregator.providers.doku import constants, mapper, signing
 from payment_aggregator.providers.doku.client import DokuClient
 from payment_aggregator.providers.doku.config import DokuConfig
+from payment_aggregator.utils import inquiry_reference
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +152,24 @@ class DokuProvider(BaseProvider):
         except ProviderUnavailable:
             body = self._remit_again(payload, inquiry)
         return mapper.remit_result(body, inquiry, request, amount_sent)
+
+    def inquire_account(self, bank_code, account_number, account_name=""):
+        """KIRIMDOKU inquiry alone (no remit follows; the idToken is unused)."""
+        self.config.require_payout_credentials()
+        bank = mapper.doku_bank(bank_code)
+        request = TransferRequest(
+            reference_no=inquiry_reference(),
+            amount=Decimal(constants.ACCOUNT_INQUIRY_AMOUNT),
+            bank_code=bank_code,
+            account_number=account_number,
+            account_name=account_name or constants.INQUIRY_PLACEHOLDER_NAME,
+        )
+        inquiry = self.client.kirimdoku_post(
+            constants.PATH_INQUIRY,
+            mapper.inquiry_payload(request, self.config, bank, constants.ACCOUNT_INQUIRY_AMOUNT),
+        )
+        mapper.raise_for_inquiry(inquiry)
+        return mapper.account_inquiry_result(inquiry, request)
 
     def _remit_again(self, payload, inquiry):
         """Remit runs once per idToken: the same idToken again either makes

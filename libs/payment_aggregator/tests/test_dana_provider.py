@@ -639,6 +639,67 @@ class TransferToBankTests(unittest.TestCase):
         self.assertEqual(provider.transfer_id_for(transfer_request()), "WD-1")
 
 
+class AccountInquiryTests(unittest.TestCase):
+    def test_returns_holder_name_and_moves_no_money(self):
+        provider, session = make_dana_provider(FakeResponse(body=INQUIRY_OK))
+        result = provider.inquire_account("BCA", "1234567890")
+        self.assertEqual(result.bank_code, "BCA")
+        self.assertEqual(result.account_number, "1234567890")
+        self.assertEqual(result.account_name, "YAYASAN SEKOLAH")
+        self.assertEqual(len(session.calls), 1)
+        self.assertTrue(session.calls[0]["url"].endswith("/v1.0/emoney/bank-account-inquiry.htm"))
+        body = session.last_json()
+        self.assertEqual(body["beneficiaryBankCode"], "014")
+        self.assertEqual(body["beneficiaryAccountNumber"], "1234567890")
+        self.assertEqual(body["amount"], {"value": "10000.00", "currency": "IDR"})
+        self.assertTrue(body["partnerReferenceNo"].startswith("INQ-"))
+
+    def test_each_inquiry_has_its_own_reference(self):
+        provider, session = make_dana_provider(FakeResponse(body=INQUIRY_OK), FakeResponse(body=INQUIRY_OK))
+        provider.inquire_account("BCA", "1234567890")
+        provider.inquire_account("BCA", "1234567890")
+        references = {json.loads(call["data"])["partnerReferenceNo"] for call in session.calls}
+        self.assertEqual(len(references), 2)
+
+    def test_needs_no_withdrawal_settings(self):
+        provider, _ = make_dana_provider(FakeResponse(body=INQUIRY_OK), payout_phone="")
+        self.assertEqual(provider.inquire_account("BCA", "1234567890").account_name, "YAYASAN SEKOLAH")
+
+    def test_missing_name_is_empty(self):
+        body = {key: value for key, value in INQUIRY_OK.items() if key != "beneficiaryAccountName"}
+        provider, _ = make_dana_provider(FakeResponse(body=body))
+        self.assertEqual(provider.inquire_account("BCA", "1234567890").account_name, "")
+
+    def test_errors(self):
+        from payment_aggregator.exceptions import InsufficientProviderBalance, InvalidDestinationAccount
+
+        cases = [
+            ({"responseCode": "4044211", "responseMessage": "Invalid Account"}, InvalidDestinationAccount),
+            ({"responseCode": "4034214", "responseMessage": "Insufficient Funds"}, InsufficientProviderBalance),
+            ({"responseCode": "4014200", "responseMessage": "Unauthorized"}, ProviderAccessDenied),
+            ({"responseCode": "4004201", "responseMessage": "Bad Request"}, ProviderRejected),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                provider, _ = make_dana_provider(FakeResponse(body=body))
+                with self.assertRaises(error):
+                    provider.inquire_account("BCA", "1234567890")
+
+    def test_no_answer_is_unavailable(self):
+        # Unlike inside a transfer, a standalone check has no withdrawal to fail.
+        provider, _ = make_dana_provider(requests.Timeout("slow"))
+        with self.assertRaises(ProviderUnavailable):
+            provider.inquire_account("BCA", "1234567890")
+
+    def test_unknown_bank_sends_nothing(self):
+        from payment_aggregator.exceptions import InvalidDestinationAccount
+
+        provider, session = make_dana_provider()
+        with self.assertRaises(InvalidDestinationAccount):
+            provider.inquire_account("NOPE", "1234567890")
+        self.assertEqual(session.calls, [])
+
+
 class TransferStatusTests(unittest.TestCase):
     def status(self, body):
         provider, session = make_dana_provider(FakeResponse(body=body))

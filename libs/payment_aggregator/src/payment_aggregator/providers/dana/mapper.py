@@ -9,6 +9,7 @@ import datetime
 from decimal import Decimal, InvalidOperation
 
 from payment_aggregator.base import (
+    AccountInquiryResult,
     BillingResult,
     BillingStatus,
     CancelResult,
@@ -347,6 +348,15 @@ def raise_for_bank_inquiry(body):
         )
     # Nothing has been sent yet: any other answer is a plain rejection.
     raise ProviderRejected("DANA account inquiry failed ({})".format(code), provider_message=_message(body), raw=body)
+
+
+def account_inquiry_result(body, request):
+    return AccountInquiryResult(
+        bank_code=request.bank_code,
+        account_number=str(body.get("beneficiaryAccountNumber") or request.account_number),
+        account_name=str(body.get("beneficiaryAccountName") or ""),
+        raw=body,
+    )
 
 
 def transfer_payload(request, config, bank_code, amount_sent):

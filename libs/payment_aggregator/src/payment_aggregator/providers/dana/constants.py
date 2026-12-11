@@ -177,6 +177,11 @@ TRANSFER_STATUS_NOT_FOUND = "07"
 
 ACCOUNT_NAME_MAX = 64
 
+# Amount sent with a standalone account inquiry (nothing is transferred).
+# DANA checks it against the Merchant Disbursement Account, so it is kept
+# small.
+ACCOUNT_INQUIRY_AMOUNT = 10000
+
 # Acknowledgements we send back to DANA's notifications.
 ACK_FINISH_NOTIFY = {"responseCode": "2005600", "responseMessage": "Successful"}
 ACK_TRANSFER_NOTIFY = {"responseCode": "2004300", "responseMessage": "Successful"}
