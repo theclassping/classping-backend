@@ -113,6 +113,28 @@ INQUIRY_OK = {
 }
 
 
+# The shape staging really answers: everything under "inquiry", the holder
+# name inside channel.additionalParam (a JSON string).
+STAGING_INQUIRY_OK = {
+    "status": 0,
+    "message": "Transfer Inquiry Approve",
+    "inquiry": {
+        "idToken": "I0223819382636820",
+        "senderCountry": {"code": "ID", "name": "Indonesia"},
+        "channel": {
+            "code": "07",
+            "name": "Bank Deposit",
+            "additionalParam": json.dumps({"banks": ["2", "8", "14"], "accountName": "Taufik Ismail"}),
+        },
+        "fund": {
+            "origin": {"amount": 100000.0, "currency": "IDR"},
+            "fees": {"total": 4500.0, "currency": "IDR",
+                     "components": [{"description": "Default Fee", "amount": 4500.0}]},
+            "destination": {"amount": 100000.0, "currency": "IDR"},
+        },
+    },
+}
+
 def remit_ok(transaction_status="50", response_code="00", response_msg="Transfer Approve"):
     return {
         "status": 0,
@@ -800,3 +822,28 @@ class AccountInquiryTests(unittest.TestCase):
         with self.assertRaises(ProviderNotConfigured):
             provider.inquire_account("BCA", "1234512345")
         self.assertEqual(session.calls, [])
+
+
+class StagingInquiryShapeTests(unittest.TestCase):
+    def test_account_check_reads_name_from_additional_param(self):
+        provider, _ = make_doku_provider(FakeResponse(200, STAGING_INQUIRY_OK))
+        result = provider.inquire_account("BCA", "0803944123")
+        self.assertEqual(result.account_name, "Taufik Ismail")
+        self.assertEqual(result.account_number, "0803944123")
+
+    def test_remit_uses_the_bank_name(self):
+        provider, session = make_doku_provider(
+            FakeResponse(200, STAGING_INQUIRY_OK), FakeResponse(200, remit_ok()), disbursement_fee=Decimal("2500")
+        )
+        result = provider.transfer_balance(transfer_request(account_number="0803944123", account_name="T Ismail"))
+        remit = session.last_json()
+        self.assertEqual(remit["inquiry"], {"idToken": "I0223819382636820"})
+        self.assertEqual(remit["beneficiaryAccount"]["name"], "Taufik Ismail")
+        self.assertEqual((remit["beneficiary"]["firstName"], remit["beneficiary"]["lastName"]), ("Taufik", "Ismail"))
+        self.assertEqual(result.fee, Decimal("4500"))
+
+    def test_unreadable_additional_param_falls_back(self):
+        body = json.loads(json.dumps(STAGING_INQUIRY_OK))
+        body["inquiry"]["channel"]["additionalParam"] = "not json"
+        provider, _ = make_doku_provider(FakeResponse(200, body))
+        self.assertEqual(provider.inquire_account("BCA", "0803944123").account_name, "")

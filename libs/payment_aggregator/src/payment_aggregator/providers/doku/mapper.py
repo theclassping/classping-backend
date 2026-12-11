@@ -6,6 +6,7 @@ status values.
 """
 
 import datetime
+import json
 import math
 import re
 from decimal import Decimal, InvalidOperation
@@ -302,19 +303,46 @@ def inquiry_token(inquiry):
     return str(inquiry["inquiry"]["idToken"])
 
 
+def _additional_param(channel):
+    """channel.additionalParam: a JSON string (or object); {} if unreadable."""
+    value = (channel or {}).get("additionalParam")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def inquiry_holder_name(body):
+    """The holder name the bank returned to the inquiry, or "".
+
+    Staging answers {"inquiry": {..., "channel": {"additionalParam":
+    "{\"accountName\": \"...\"}"}}}; the doc's sample has a top-level
+    beneficiaryAccount.name. Both are read."""
+    inquiry = body.get("inquiry") or {}
+    for block in (inquiry, body):
+        name = _additional_param(block.get("channel")).get("accountName")
+        if name:
+            return str(name).strip()
+        name = (block.get("beneficiaryAccount") or {}).get("name")
+        if name:
+            return str(name).strip()
+    return ""
+
+
 def inquiry_account_name(inquiry, request):
     """The holder name the bank returned, else the one entered."""
-    return str((inquiry.get("beneficiaryAccount") or {}).get("name") or request.account_name)
+    return inquiry_holder_name(inquiry) or request.account_name
 
 
 def account_inquiry_result(body, request):
-    """Only the name KIRIMDOKU returns is reported, never the one we sent
-    (staging returned none)."""
-    account = body.get("beneficiaryAccount") or {}
+    """Only the name KIRIMDOKU returns is reported, never the one we sent."""
+    account = body.get("beneficiaryAccount") or (body.get("inquiry") or {}).get("beneficiaryAccount") or {}
     return AccountInquiryResult(
         bank_code=request.bank_code,
         account_number=str(account.get("number") or request.account_number),
-        account_name=str(account.get("name") or ""),
+        account_name=inquiry_holder_name(body),
         raw=body,
     )
 
