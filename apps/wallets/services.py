@@ -487,9 +487,15 @@ def _send_to_provider(withdrawal):
         raise ProviderUnavailable(
             "The provider refused the request; the balance was returned.", withdrawal_id=withdrawal.pk
         )
-    except provider_errors.ProviderUnavailable:
-        # Outcome unknown: never reverse; the callback settles it.
+    except provider_errors.ProviderUnavailable as error:
+        # Outcome unknown: never reverse; the callback or the poll settles it.
         logger.exception("Withdrawal %s outcome unknown", withdrawal.withdrawal_no)
+        if error.provider_transfer_id:
+            # An id the provider can still be asked about (KIRIMDOKU's
+            # inquiry idToken): the poll checks the transfer with it.
+            Withdrawal.objects.filter(pk=withdrawal.pk, provider_disbursement_id="").update(
+                provider_disbursement_id=error.provider_transfer_id
+            )
         return flag_withdrawal_for_review(
             withdrawal.pk, "Provider did not answer; waiting for the disbursement callback."
         )

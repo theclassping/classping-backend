@@ -1,8 +1,8 @@
 """
 DOKU channels and protocol constants: DOKU Checkout (pay-in, Non-SNAP) and
-Kirim DOKU (payout, SNAP).
+KIRIMDOKU (payout, API v2).
 
-Source: https://developers.doku.com (index: /llms.txt), read 2026-11-15.
+Checkout source: https://developers.doku.com (index: /llms.txt), read 2026-11-15.
 Contract rates are not here: the application passes them to
 DokuProvider(channel_fees=..., channel_flat_fees=...).
 """
@@ -113,72 +113,105 @@ PAYMENT_DUE_MINUTES_MAX = 999999
 # EXPIRED stays pending here because expiry is an application rule.
 TRANSACTION_SUCCESS = "SUCCESS"
 
-# --- Payout: Kirim DOKU (SNAP, B2B token + HMAC-SHA512) -------------------
+# --- Payout: KIRIMDOKU API v2 (agentKey + AES signature) -------------------
+# Source: KIRIMDOKU API Documentation v2.0 (staging.doku.com/kirimdoku/v2/
+# apiDoc, behind the agent login), read 2026-12-10.
 
-PATH_ACCESS_TOKEN = "/authorization/v1/access-token/b2b"
-PATH_ACCOUNT_INQUIRY = "/snap/v1.1/emoney/bank-account-inquiry"
-PATH_TRANSFER_BANK = "/snap/v1.1/emoney/transfer-bank"
-PATH_TRANSFER_STATUS = "/snap/v1.1/qr/qr-mpm-status"  # Kirim DOKU Check Status
-PATH_BALANCE_INQUIRY = "/snap/v1.1/balance-inquiry"
+PAYOUT_BASE_URL_STAGING = "https://staging.doku.com/apikirimdoku"
+PAYOUT_BASE_URL_PRODUCTION = "https://kirimdoku.com/v2/api"
 
-# CHANNEL-ID header. DOKU does not publish a value for Kirim DOKU;
-# override with DOKU_PAYOUT_CHANNEL_ID if DOKU gives another one.
-DEFAULT_CHANNEL_ID = "H2H"
+# ping and checkbalance carry agentKey / requestId / signature in the BODY;
+# the other endpoints carry them as HEADERS.
+PATH_PING = "/ping"
+PATH_CHECK_BALANCE = "/checkbalance"
+PATH_INQUIRY = "/cashin/inquiry"
+PATH_REMIT = "/cashin/remit"
+PATH_TRANSACTION_INFO = "/transaction/info"
+
 CURRENCY = "IDR"
-SENDER_COUNTRY_CODE = "ID"
+COUNTRY_CODE = "ID"
+CHANNEL_BANK_TRANSFER = "07"
 DEFAULT_SENDER_ID_TYPE = "KTP"
+DEFAULT_BENEFICIARY_CITY = "Jakarta"
 
-# additionalInfo.channelCode: "07" bank deposit (online), "11" BI-FAST.
-# Empty = not sent (DOKU's default routing; the sandbox test cases need 07
-# or no value).
-CHANNEL_CODE_BANK_DEPOSIT = "07"
-CHANNEL_CODE_BI_FAST = "11"
+# Response "status" (every endpoint).
+API_OK = 0
+API_ERROR = -1  # internal error / temporarily unavailable: outcome unknown
+API_UNAUTHORIZED = 9  # bad agentKey / signature
+# 91 is "access blocked" in the doc's table, but staging also answers 91 to
+# business limits ("Receiving amount not exceeding minimum limit"): it only
+# means access denied when the message says so.
+API_BLOCKED = 91
+API_NOT_FOUND = 21
 
-# serviceCode of Transfer Bank, sent to Check Status.
-SERVICE_CODE_TRANSFER = "43"
+# Transaction status: remit.transactionStatus, transaction.status (info).
+TRX_UNKNOWN = "0"
+TRX_CREATED = "10"
+TRX_UNPAID = "20"  # bank / wallet not paid yet
+TRX_LOCKED = "30"
+TRX_FAILED = "35"
+TRX_REFUNDED = "40"
+TRX_FULLY_REFUNDED = "41"
+TRX_SUCCESS = "50"
+TRX_BANK_TIMEOUT = "64"
+TRX_PROCESSING = (TRX_UNKNOWN, TRX_CREATED, TRX_UNPAID, TRX_LOCKED)
+# Final failures: the money is back in Classping's KIRIMDOKU deposit.
+TRX_FAILURES = (TRX_FAILED, TRX_REFUNDED, TRX_FULLY_REFUNDED, TRX_BANK_TIMEOUT)
 
-# Access token: valid 900 s; renewed this many seconds early.
-TOKEN_REFRESH_MARGIN_SECONDS = 60
+# Refund notification (KIRIMDOKU -> us): activityCode of a refund.
+NOTIFY_ACTIVITY_REFUND = "200"
 
-RESPONSE_TOKEN_SUCCESS = "2007300"
-RESPONSE_INQUIRY_SUCCESS = "2004200"
-RESPONSE_TRANSFER_SUCCESS = "2004300"  # PAID
-RESPONSE_TRANSFER_PENDING = "2024300"  # UNPAID: settled by notification / T+1
-RESPONSE_STATUS_SUCCESS = "2005300"
-RESPONSE_STATUS_NOT_FOUND = "4045301"
-RESPONSE_BALANCE_SUCCESS = "2001100"
-
-# Transfer Bank business errors (the transfer was not made).
-TRANSFER_INSUFFICIENT_FUNDS = ("4034314",)
-TRANSFER_INVALID_ACCOUNT = ("4034305", "4034309", "4034318", "4044311", "4044303")
-TRANSFER_DUPLICATE = ("4094301", "4094302")
-# Account Inquiry: beneficiary account invalid / bank not supported.
-INQUIRY_INVALID_ACCOUNT = ("4044211", "4044203")
-
-# Check Status latestTransactionStatus.
-TRANSFER_STATUS_SUCCESS = "00"
-TRANSFER_STATUS_PENDING = "03"
-TRANSFER_STATUS_REFUNDED = "04"
-TRANSFER_STATUS_FAILED = "06"
-
-# Unpaid / Refund notification transactionStatus.
-NOTIFY_STATUS_SUCCESS = "50"
-NOTIFY_STATUS_FAILED = "35"
-NOTIFY_STATUS_UNPAID = "20"
-NOTIFY_STATUS_REFUNDED = "40"
-
-# Reply Kirim DOKU expects to a processed notification (plus transactionId).
+# Reply KIRIMDOKU expects to a processed notification (plus transactionId);
+# it retries up to 3 times until it gets it.
 NOTIFY_ACK = {"responseCode": "00", "responseMessage": "Successfully processed", "status": True}
 
 ACCOUNT_NAME_MAX = 64
-REMARK_MAX = 255
+NOTE_MAX = 255
+REQUEST_ID_MAX = 36
 
-# Payout banks: Classping bank code -> (BI code = DOKU bank ID, display name).
-BANKS = SHARED_BANKS
+# Payout banks: Classping bank code -> (BI bank id, SWIFT code, KIRIMDOKU
+# bank name), from the doc's "List Supported Bank". Remit needs all three.
+# A shared bank missing here (Krom / Bisnis Internasional, 459) is not in
+# KIRIMDOKU's list and is not offered.
+PAYOUT_BANKS = {
+    "BCA": ("014", "CENAIDJA", "Bank Central Asia BCA"),
+    "BNI": ("009", "BNINIDJA", "Bank BNI"),
+    "BRI": ("002", "BRINIDJA", "Bank BRI"),
+    "MANDIRI": ("008", "BMRIIDJA", "Bank Mandiri"),
+    "CIMB": ("022", "BNIAIDJA", "CIMB Niaga"),
+    "SEABANK": ("535", "KSEBIDJ1", "BANK SEABANK INDONESIA"),
+    "UOB": ("023", "BBIJIDJA", "Bank UOB Buana"),
+    "OCBC": ("028", "NISPIDJA", "OCBC NISP"),
+    "DBS": ("046", "DBSBIDJA", "Bank DBS Indonesia"),
+    "MAYBANK": ("016", "IBBKIDJA", "BII Maybank"),
+    "MASPION": ("157", "MASPIDJA", "Bank Maspion Indonesia"),
+    "STANCAR": ("050", "SCBLIDJX", "Bank Standard Chartered"),
+    "PERMATA": ("013", "BBBAIDJA", "Bank Permata"),
+    "MAYAPADA": ("097", "MAYAIDJA", "Bank Mayapada International"),
+    "MEGA_SYR": ("506", "BUTGIDJ1", "Bank Syariah Mega"),
+    "ARTHA": ("037", "ARTGIDJA", "Bank Arta Graha"),
+    "BCASYARIAH": ("536", "SYCAIDJ1", "Bank BCA Syariah"),
+    "DANAMON": ("011", "BDINIDJA", "Bank Danamon"),
+    "BSI": ("451", "BSMDIDJA", "BANK SYARIAH INDONESIA"),
+    "MEGA": ("426", "MEGAIDJA", "Bank Mega"),
+    "SINARMAS": ("153", "SBJKIDJA", "Bank Sinarmas"),
+    "JAGO": ("542", "ATOSIDJ1", "BANK JAGO"),
+    "BNC": ("490", "YUDBIDJ1", "BANK NEO COMMERCE"),
+    "SAHABAT_SAMPOERNA": ("523", "BDIPIDJ1", "BANK SAHABAT SAMPOERNA"),
+    "BCA_DIGITAL": ("501", "BBLUIDJA", "BANK BCA DIGITAL"),
+    "INA_PERDANA": ("513", "INPBIDJ1", "Bank Ina Perdania"),
+    "ALLO": ("567", "HRDAIDJ1", "Bank Harda International"),
+    "HANA": ("484", "HNBNIDJA", "Bank Hana"),
+    "NOBU": ("503", "LFIBIDJ1", "Bank National Nobu"),
+    "BTPN": ("213", "TAPEIDJ1", "Bank BTPN"),
+}
+
+# Display names offered to the branch (shared, provider-neutral names).
+BANKS = {code: SHARED_BANKS[code] for code in PAYOUT_BANKS if code in SHARED_BANKS}
 
 # --- Protocol -------------------------------------------------------------
 
 REQUEST_TIMEOUT_SECONDS = 15
 
-# Checkout expired_date "yyyyMMddHHmmss" and Kirim DOKU X-TIMESTAMP are WIB.
+# Checkout expired_date "yyyyMMddHHmmss" is WIB.
 PROVIDER_UTC_OFFSET_HOURS = 7

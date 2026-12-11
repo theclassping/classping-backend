@@ -114,7 +114,8 @@ def dana_notify_headers(path, raw_body, x_timestamp="2026-11-12T10:30:00+07:00")
 
 DOKU_CLIENT_ID = "BRN-0000-0000000000001"
 DOKU_SECRET_KEY = "SK-doku-test-secret"
-DOKU_AGENT_KEY = "agent-key-test"
+DOKU_AGENT_KEY = "A00001"
+DOKU_ENCRYPTION_KEY = "testkey012345678"  # 16 characters (AES-128)
 
 
 def make_doku_config(**overrides):
@@ -126,14 +127,13 @@ def make_doku_config(**overrides):
         secret_key=DOKU_SECRET_KEY,
         notify_url="https://api.example.com/api/webhooks/payment/",
         return_url="https://app.example.com/payment/finish",
-        payout_client_id=DOKU_CLIENT_ID,
-        payout_secret_key=DOKU_SECRET_KEY,
-        private_key="unused",
-        payout_account_no="1000000001",
+        payout_base_url="https://staging.doku.com/apikirimdoku",
         payout_agent_key=DOKU_AGENT_KEY,
-        sender_phone="6281200000000",
+        payout_encryption_key=DOKU_ENCRYPTION_KEY,
         sender_first_name="Classping",
         sender_last_name="Indonesia",
+        sender_phone="6281200000000",
+        sender_birth_date="1990-01-01",
         sender_id_number="3171000000000001",
     )
     values.update(overrides)
@@ -141,8 +141,7 @@ def make_doku_config(**overrides):
 
 
 def make_doku_provider(*responses, channel_fees=None, channel_flat_fees=None, disbursement_fee=None, now=None, **config_overrides):
-    """A real DokuProvider talking to a FakeSession; Kirim DOKU tokens are
-    signed with key_pair("merchant")."""
+    """A real DokuProvider talking to a FakeSession."""
     from payment_aggregator.providers.doku.provider import DokuProvider
 
     session = FakeSession(*responses)
@@ -154,7 +153,6 @@ def make_doku_provider(*responses, channel_fees=None, channel_flat_fees=None, di
         session=session,
         now=now,
     )
-    provider._private_key = key_pair("merchant")[0]
     return provider, session
 
 
@@ -171,11 +169,13 @@ def doku_notify_headers(path, raw_body, client_id=DOKU_CLIENT_ID, secret_key=DOK
     }
 
 
-def doku_token_response():
-    return FakeResponse(200, {
-        "responseCode": "2007300",
-        "responseMessage": "Successful",
-        "accessToken": "token-abc",
-        "tokenType": "Bearer",
-        "expiresIn": 900,
-    })
+def kirimdoku_notify_headers(request_id="notif-1", agent_key=DOKU_AGENT_KEY, encryption_key=DOKU_ENCRYPTION_KEY):
+    """Headers KIRIMDOKU sends with a refund notification."""
+    from payment_aggregator.providers.doku import signing
+
+    return {
+        "Content-Type": "application/json",
+        "requestId": request_id,
+        "agentKey": agent_key,
+        "signature": signing.kirimdoku_signature(agent_key, request_id, encryption_key),
+    }

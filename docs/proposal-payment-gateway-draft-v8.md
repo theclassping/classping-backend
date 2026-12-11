@@ -274,7 +274,7 @@ Aturan implementasi:
 | `DANA_RETURN_URL` | Wajib; halaman kembali setelah bayar |
 | `DANA_PAYOUT_PHONE` | Wajib untuk penarikan |
 | `DANA_NOTIFY_URL`, `DANA_MCC` (default 8211), `DANA_BASE_URL` | Opsional |
-| `DOKU_*`, `CLASSPING_DOKU_PRIVATE_KEY` | Hanya bila `PAYMENT_PROVIDER=doku` |
+| `DOKU_*` | Hanya bila `PAYMENT_PROVIDER=doku` |
 | `SUBSCRIPTION_TAX_RATE` (default `0.11`), `SUBSCRIPTION_TRIAL_DAYS` (default `180`) | Langganan cabang |
 
 Kunci PEM boleh berisi baris baru asli atau `\n` literal, dan tidak pernah di-commit.
