@@ -80,6 +80,10 @@ class RoleManagementTests(TestCase):
                         serializer = UserUpdateSerializer(target, data={"role": destination}, partial=True,
                                                           context={"request": SimpleNamespace(user=actor)})
                         permitted = target_role in allowed[actor_role] and destination in allowed[actor_role]
+                        # Only the branch principal (or an admin) may change a
+                        # staff colleague's role; this STAFF actor is an officer.
+                        if actor_role == "STAFF" and target_role in ("STAFF", "TEACHER") and destination != target_role:
+                            permitted = False
                         if permitted:
                             self.assertTrue(serializer.is_valid(), serializer.errors)
                         elif actor_role == "PARENT" and target.pk == actor.pk:

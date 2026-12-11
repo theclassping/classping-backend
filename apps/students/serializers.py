@@ -16,6 +16,11 @@ from apps.locations.serializers import (
     preloaded_location,
 )
 from apps.uploads.serializers import resolve_image_input
+from apps.users.role_policy import (
+    check_account_management,
+    check_parent_login_change,
+    parent_within_scope,
+)
 from .models import Student, StudentGuardian
 
 logger = logging.getLogger(__name__)
@@ -526,16 +531,35 @@ class StudentSerializer(serializers.ModelSerializer):
             # Create new guardian if inline data provided.
             if new_guardian_data:
                 email = new_guardian_data.get("email")
-                
+
                 # Check if User with this email already exists
-                existing_user = User.objects.filter(email=email).first()
-                
+                existing_user = (
+                    User.objects.filter(email__iexact=email).first()
+                    if email else None
+                )
+
                 if existing_user:
                     if str(existing_user.role).lower() != User.Role.PARENT.lower():
                         raise serializers.ValidationError({
                             "student_guardians": (
                                 f"The user with email {email} must have the PARENT role "
                                 "to be linked as a guardian."
+                            )
+                        })
+
+                    # Linking by email must not pull in a parent who belongs
+                    # to students the caller cannot see (another school or
+                    # class); that would expose the account and let the
+                    # caller change its login.
+                    request = self.context.get("request")
+                    if request is not None and not parent_within_scope(
+                        request.user, existing_user
+                    ):
+                        raise serializers.ValidationError({
+                            "student_guardians": (
+                                "A parent account with this email is already linked to "
+                                "students outside your access. Ask a platform admin to "
+                                "link it."
                             )
                         })
 
@@ -566,8 +590,9 @@ class StudentSerializer(serializers.ModelSerializer):
         if request is not None and not (
             request.user.pk == user.pk and request.user.role == User.Role.PARENT
         ):
-            from apps.users.role_policy import check_account_management
             check_account_management(request.user, user)
+            if "email" in data:
+                check_parent_login_change(request.user, user)
         if "email" in data:
             if not data["email"]:
                 raise serializers.ValidationError({

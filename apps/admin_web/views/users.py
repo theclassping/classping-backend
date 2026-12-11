@@ -229,6 +229,11 @@ def user_edit(request, pk):
         pk=pk,
     )
 
+    # The ADMIN role sits below platform superusers: it must not be able to
+    # reset, lock or edit a superuser account.
+    if user.is_superuser and not request.user.is_superuser:
+        return HttpResponseForbidden()
+
     if request.method == "POST":
 
         email = request.POST.get(
@@ -406,6 +411,11 @@ def user_deactivate(request, pk):
         pk=pk,
     )
 
+    # The ADMIN role sits below platform superusers: it must not be able to
+    # reset, lock or edit a superuser account.
+    if user.is_superuser and not request.user.is_superuser:
+        return HttpResponseForbidden()
+
     if request.method == "POST":
 
         user.is_active = False
@@ -437,6 +447,11 @@ def user_activate(request, pk):
         User,
         pk=pk,
     )
+
+    # The ADMIN role sits below platform superusers: it must not be able to
+    # reset, lock or edit a superuser account.
+    if user.is_superuser and not request.user.is_superuser:
+        return HttpResponseForbidden()
 
     if request.method == "POST":
 

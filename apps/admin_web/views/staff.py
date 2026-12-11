@@ -1,5 +1,6 @@
 from ..views_common import *
 
+@login_required(login_url="admin_web:login")
 def staff_detail(request, pk):
     staff = get_object_or_404(
         Staff.objects.select_related("user", "branch__school"),
@@ -8,6 +9,7 @@ def staff_detail(request, pk):
     return render(request, "admin_web/staff/detail.html", {"staff": staff})
 
 
+@login_required(login_url="admin_web:login")
 def staff_list(request):
     """
     Display all staff members.

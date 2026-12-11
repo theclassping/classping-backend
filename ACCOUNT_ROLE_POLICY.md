@@ -10,10 +10,35 @@ Module permissions can further restrict access but cannot override these limits.
 | TEACHER | PARENT linked to students in their assigned classes |
 | PARENT | Their own profile only; no role or activation changes |
 
-Non-admins cannot manage accounts with Django `is_staff` or `is_superuser` flags.
+Non-admins cannot manage accounts with Django `is_staff` or `is_superuser` flags,
+and the ADMIN role cannot manage superuser accounts (API and admin web).
 Existing query scopes still apply when editing accounts. Changes to role do not
 automatically create a missing staff or guardian profile; configure the relevant
 profile when changing between staff and parent roles.
+
+## Login changes (email, status, staff type)
+
+Changing someone's email lets the actor take the account over with
+forgot-password, so these extra limits apply on top of the table above
+(`apps/users/role_policy.py`):
+
+- **Parents.** A non-admin may change a parent's email or active status only if
+  every student linked to that parent is visible to them. A parent shared with
+  another school or class can only be changed by an ADMIN. Linking an existing
+  parent by email (`student_guardians[].user`) follows the same rule, and the
+  email match ignores case.
+- **Staff.** For another staff member's `email`, `staff_type`, `is_active` or
+  role, a non-admin must be the active principal of that branch, and may not
+  change another principal or appoint one. Nobody may change their own staff
+  type, role or status; changing one's own email is allowed. This applies to
+  both `/api/staffs/` and `/api/users/`.
+
+## Manual payments
+
+Only an ADMIN or the branch principal/officer may create a payment as
+`completed`/`rejected`, verify or reject one, or change a payment that is
+already completed or rejected. Other staff (including teachers) can record
+submitted payments only.
 
 ## Creating users
 

@@ -198,6 +198,55 @@ class PaymentApiTests(TestCase):
         self.invoice.refresh_from_db()
         self.assertEqual(self.invoice.status, StudentInvoice.Status.PAID)
 
+    def _non_finance_staff(self):
+        """A STAFF-role login whose profile is a teacher: in the branch, with
+        payments module rights, but not principal or officer."""
+        user = User.objects.create_user(
+            email="clerk-payment@example.com", password="StrongPassword123!", role=User.Role.STAFF,
+        )
+        staff = Staff.objects.create(
+            user=user, branch=self.staff_user.staff.branch, first_name="Class", last_name="Teacher",
+            email=user.email, staff_type=Staff.StaffType.TEACHER,
+            hire_date=date(2026, 7, 1), qualification="Education",
+        )
+        # Teaching the invoice's class makes the invoice and payment visible.
+        from apps.classes.models import ClassTeacher
+        ClassTeacher.objects.create(class_obj=self.invoice.class_student.class_obj, staff=staff)
+        return user
+
+    @patch("apps.payments.notifications.Mailer")
+    def test_non_finance_staff_cannot_mark_payment_completed(self, mailer):
+        client = APIClient()
+        client.force_authenticate(user=self._non_finance_staff())
+        response = client.post("/api/payments/", {
+            "student_invoice_id": self.invoice.id, "amount": "100000.00",
+            "payment_method": "bank_transfer", "status": "completed",
+        }, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertFalse(Payment.objects.filter(student_invoice=self.invoice).exists())
+
+        payment = Payment.objects.create(
+            student_invoice=self.invoice, amount=Decimal("100000"),
+            payment_method=Payment.PaymentMethod.BANK_TRANSFER,
+        )
+        response = client.patch(f"/api/payments/{payment.id}/", {"status": "completed"}, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        self.invoice.refresh_from_db()
+        self.assertNotEqual(self.invoice.status, StudentInvoice.Status.PAID)
+
+    @patch("apps.payments.notifications.Mailer")
+    def test_non_finance_staff_cannot_change_a_verified_payment(self, mailer):
+        payment = Payment.objects.create(
+            student_invoice=self.invoice, amount=Decimal("100000"),
+            payment_method=Payment.PaymentMethod.BANK_TRANSFER, status=Payment.Status.COMPLETED,
+        )
+        client = APIClient()
+        client.force_authenticate(user=self._non_finance_staff())
+        response = client.patch(f"/api/payments/{payment.id}/", {"amount": "1.00"}, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount, Decimal("100000"))
+
     @patch("apps.payments.notifications.Mailer")
     def test_staff_can_reject_payment_and_mark_invoice_unpaid(self, mailer):
         payment = Payment.objects.create(

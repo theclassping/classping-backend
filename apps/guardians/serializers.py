@@ -5,7 +5,9 @@ from rest_framework import serializers
 
 from apps.uploads.serializers import resolve_image_input
 from apps.students.models import Student, StudentGuardian
+from apps.core.access import scope_queryset
 from apps.users.managers import generate_temporary_password
+from apps.users.role_policy import check_account_management, check_parent_login_change
 from .models import Guardian
 
 logger = logging.getLogger(__name__)
@@ -101,14 +103,40 @@ class GuardianSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         relations = validated_data.pop("student_guardians", None)
         if "email" in validated_data:
-            instance.user.email = validated_data["email"]
-            instance.user.save(update_fields=["email", "updated_at"])
+            validated_data["email"] = self._change_login_email(
+                instance, validated_data["email"]
+            )
         guardian = super().update(instance, validated_data)
         if relations is not None:
             self._sync_student_guardians(guardian, relations)
         return guardian
 
+    def _change_login_email(self, guardian, email):
+        """Apply a new email to the guardian's login, with the same limits as
+        the users API: the caller must manage this parent and see all of
+        their students, and the address must be unused."""
+        user = guardian.user
+        if not email:
+            raise serializers.ValidationError({"email": "Email cannot be empty."})
+        email = User.objects.normalize_email(email)
+        if user is None or email == user.email:
+            return email
+        request = self.context.get("request")
+        if request is not None and request.user.pk != user.pk:
+            check_account_management(request.user, user)
+            check_parent_login_change(request.user, user)
+        if User.objects.filter(email__iexact=email).exclude(pk=user.pk).exists():
+            raise serializers.ValidationError({"email": "A user with this email already exists."})
+        user.email = email
+        user.save(update_fields=["email", "updated_at"])
+        return email
+
     def _sync_student_guardians(self, guardian, relations):
+        request = self.context.get("request")
+        visible_students = (
+            scope_queryset(Student.objects.all(), request.user)
+            if request is not None else None
+        )
         for relation_data in relations:
             relation_id = relation_data.pop("id", None)
             student = relation_data.pop("student")
@@ -117,6 +145,17 @@ class GuardianSerializer(serializers.ModelSerializer):
             ).first() if relation_id else guardian.student_guardians.filter(
                 student=student
             ).first()
+
+            # A guardian can also be linked to students of another school;
+            # those links are not the caller's to move or edit.
+            if (
+                relation
+                and visible_students is not None
+                and not visible_students.filter(pk=relation.student_id).exists()
+            ):
+                raise serializers.ValidationError({
+                    "student_guardians": f"No existing link with id {relation_id} for this guardian."
+                })
 
             if relation:
                 relation.student = student

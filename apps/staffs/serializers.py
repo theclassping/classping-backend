@@ -3,7 +3,7 @@ from django.db import transaction
 from rest_framework import serializers
 
 from apps.users.managers import generate_temporary_password
-from apps.users.role_policy import check_account_management
+from apps.users.role_policy import check_account_management, check_staff_account_change
 from .models import Staff
 
 User = get_user_model()
@@ -61,6 +61,21 @@ class StaffSerializer(serializers.ModelSerializer):
             if self.instance is not None and self.instance.user is not None:
                 check_account_management(request.user, self.instance.user, expected_role)
             check_account_management(request.user, user, expected_role)
+            if self.instance is None:
+                if attrs.get("staff_type") == Staff.StaffType.PRINCIPAL:
+                    check_staff_account_change(
+                        request.user, None, {"staff_type"}, Staff.StaffType.PRINCIPAL
+                    )
+            else:
+                changed = {
+                    field for field, value in attrs.items()
+                    if getattr(self.instance, field) != value
+                }
+                if "user" in changed:
+                    changed.add("email")
+                check_staff_account_change(
+                    request.user, self.instance, changed, attrs.get("staff_type")
+                )
         if (
             user
             and (

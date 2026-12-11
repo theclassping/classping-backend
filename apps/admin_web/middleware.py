@@ -1,4 +1,5 @@
 from django.http import HttpResponseForbidden
+from django.shortcuts import redirect
 
 
 class AdminWebRoleMiddleware:
@@ -18,8 +19,12 @@ class AdminWebRoleMiddleware:
     def process_view(self, request, view_func, view_args, view_kwargs):
         if not request.path.startswith("/admin-web/"):
             return None
-        if request.path in self.exempt_paths or not request.user.is_authenticated:
+        if request.path in self.exempt_paths:
             return None
+        # Every other admin-web page requires a session, even if a view
+        # forgets its own @login_required.
+        if not request.user.is_authenticated:
+            return redirect("admin_web:login")
         # POST forms can delete records or replace media, including cascades.
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             if str(request.user.role).upper() not in {"TEACHER", "ADMIN", "STAFF"}:

@@ -39,6 +39,7 @@ def _capacity_context(raw=""):
     }
 
 
+@login_required(login_url="admin_web:login")
 def storage_overview(request):
     """Every branch's media storage, fullest first."""
     branches = Branch.objects.select_related("school")
@@ -48,6 +49,7 @@ def storage_overview(request):
         row["school_name"] = names.get(row["branch_id"], "")
     return render(request, "admin_web/branches/storage.html", {"rows": rows})
 
+@login_required(login_url="admin_web:login")
 def branch_detail(request, school_pk, pk):
     school = get_object_or_404(School, pk=school_pk)
     branch = get_object_or_404(
@@ -72,6 +74,7 @@ def branch_detail(request, school_pk, pk):
     )
 
 
+@login_required(login_url="admin_web:login")
 def branch_create(request, school_pk):
     """
     Create a new branch for a school.
@@ -257,6 +260,7 @@ def branch_create(request, school_pk):
     )
 
 
+@login_required(login_url="admin_web:login")
 def branch_edit(request, school_pk, pk):
     """
     Edit an existing Branch.
@@ -637,6 +641,7 @@ def branch_edit(request, school_pk, pk):
     )
 
 
+@login_required(login_url="admin_web:login")
 def branch_deactivate(request, school_pk, pk):
     """
     Deactivate a Branch.
@@ -719,6 +724,7 @@ def branch_deactivate(request, school_pk, pk):
     )
 
 
+@login_required(login_url="admin_web:login")
 def branch_set_active(request, school_pk, pk, active):
     school = get_object_or_404(School, pk=school_pk)
     branch = get_object_or_404(Branch, pk=pk, school=school)
