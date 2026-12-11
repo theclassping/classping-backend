@@ -10,27 +10,23 @@ Checkout and its notifications (Non-SNAP, HMAC-SHA256 with the Secret Key):
   Request-Target is the DOKU path we call, or, for a notification, the path
   of OUR notification URL. Request-Timestamp is UTC ("...Z").
 
-Kirim DOKU (SNAP):
-  - B2B access token: X-SIGNATURE = base64(SHA256withRSA(private key,
-    client_id + "|" + X-TIMESTAMP)).
-  - Transactions: X-SIGNATURE = base64(hmac_sha512(client secret,
-    METHOD:PATH:ACCESS_TOKEN:lowercase_hex(sha256(minified body)):X-TIMESTAMP)).
-  X-TIMESTAMP is WIB ("YYYY-MM-DDTHH:mm:ss+07:00").
+KIRIMDOKU API v2 (payout), requests and refund notifications:
+
+    signature = base64(AES_ECB_PKCS5(encryptionKey, agentKey + requestId))
+
+  encryptionKey is the 16-character key KIRIMDOKU gives the agent (AES-128);
+  Java's plain "AES" cipher is AES/ECB/PKCS5Padding. The body is not signed.
 """
 
 import base64
-import binascii
 import datetime
 import hashlib
 import hmac
 import json
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from payment_aggregator.providers.doku import constants
-
-WIB = datetime.timezone(datetime.timedelta(hours=constants.PROVIDER_UTC_OFFSET_HOURS), name="WIB")
 HMAC_PREFIX = "HMACSHA256="
 
 
@@ -91,40 +87,24 @@ def verify_checkout_signature(secret_key, headers, targets, raw_body):
     )
 
 
-# --- Kirim DOKU (SNAP) ------------------------------------------------------
+# --- KIRIMDOKU API v2 -------------------------------------------------------
 
 
-def snap_timestamp(now=None):
-    """X-TIMESTAMP: YYYY-MM-DDTHH:mm:ss+07:00 (Jakarta time)."""
-    now = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(WIB)
-    return now.strftime("%Y-%m-%dT%H:%M:%S+07:00")
+def kirimdoku_signature(agent_key, request_id, encryption_key):
+    key = _to_bytes(encryption_key)
+    if len(key) not in (16, 24, 32):
+        raise ValueError("KIRIMDOKU encryption key must be 16, 24 or 32 bytes")
+    padder = sym_padding.PKCS7(algorithms.AES.block_size).padder()
+    data = padder.update(_to_bytes(agent_key + request_id)) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return base64.b64encode(encryptor.update(data) + encryptor.finalize()).decode("ascii")
 
 
-def load_private_key(key_bytes):
-    """PEM, or raw base64 of a PKCS#8 / PKCS#1 DER key."""
-    text = key_bytes.decode("utf-8").strip()
-    if "-----BEGIN" in text:
-        return serialization.load_pem_private_key(key_bytes, password=None)
+def verify_kirimdoku_signature(agent_key, request_id, encryption_key, signature):
+    if not (agent_key and request_id and signature):
+        return False
     try:
-        der = base64.b64decode("".join(text.split()), validate=True)
-    except (binascii.Error, ValueError):
-        raise ValueError("Key is neither PEM nor base64")
-    return serialization.load_der_private_key(der, password=None)
-
-
-def token_signature(client_id, x_timestamp, private_key):
-    signature = private_key.sign(
-        "{}|{}".format(client_id, x_timestamp).encode("utf-8"), padding.PKCS1v15(), hashes.SHA256()
-    )
-    return base64.b64encode(signature).decode("ascii")
-
-
-def snap_string_to_sign(method, path, access_token, body, x_timestamp):
-    body_hash = hashlib.sha256(_to_bytes(body)).hexdigest().lower()
-    return "{}:{}:{}:{}:{}".format(method.upper(), path, access_token, body_hash, x_timestamp)
-
-
-def snap_signature(client_secret, method, path, access_token, body, x_timestamp):
-    string_to_sign = snap_string_to_sign(method, path, access_token, body, x_timestamp)
-    mac = hmac.new(_to_bytes(client_secret), string_to_sign.encode("utf-8"), hashlib.sha512).digest()
-    return base64.b64encode(mac).decode("ascii")
+        expected = kirimdoku_signature(agent_key, request_id, encryption_key)
+    except ValueError:
+        return False
+    return hmac.compare_digest(expected, signature)

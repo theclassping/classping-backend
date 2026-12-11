@@ -7,14 +7,12 @@ import unittest
 from decimal import Decimal
 
 import requests
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from payment_aggregator.base import BillingRequest, BillingStatus, TransferRequest, TransferStatus
 from payment_aggregator.exceptions import (
     BillingNotFound,
-    DuplicateTransfer,
-    InsufficientProviderBalance,
     InvalidCallback,
     InvalidDestinationAccount,
     ProviderAccessDenied,
@@ -27,11 +25,11 @@ from payment_aggregator.providers.doku import signing
 from payment_aggregator.testing import (
     DOKU_AGENT_KEY,
     DOKU_CLIENT_ID,
+    DOKU_ENCRYPTION_KEY,
     DOKU_SECRET_KEY,
     FakeResponse,
     doku_notify_headers,
-    doku_token_response,
-    key_pair,
+    kirimdoku_notify_headers,
     make_doku_provider,
 )
 
@@ -93,21 +91,81 @@ PAID_NOTIFICATION = {
     "transaction": {"status": "SUCCESS", "date": "2026-11-15T04:10:00Z", "original_request_id": "r-1"},
 }
 
+# KIRIMDOKU API v2 responses, shaped like the doc's samples.
 INQUIRY_OK = {
-    "responseCode": "2004200",
-    "responseMessage": "Successful",
-    "beneficiaryAccountNumber": "1234512345",
-    "beneficiaryAccountName": "BUDI SANTOSO",
-    "beneficiaryBankCode": "014",
-    "sessionId": "SESSION-1",
-    "additionalInfo": {"feeAmount": "2500.00", "beneficiaryAmount": "97500.00"},
+    "status": 0,
+    "message": "Inquiry succeed",
+    "inquiry": {
+        "idToken": "I089180149940",
+        "fund": {
+            "origin": {"amount": 97500, "currency": "IDR"},
+            "destination": {"amount": 97500, "currency": "IDR"},
+            "fees": {"total": 6500, "currency": "IDR", "components": [{"description": "Admin Fee", "amount": 6500}]},
+        },
+    },
+    "channel": {"code": "07", "name": "Bank Deposit"},
+    "beneficiaryAccount": {
+        "bank": {"id": "014", "code": "CENAIDJA", "name": "Bank Central Asia BCA"},
+        "number": "1234512345",
+        "name": "BUDI SANTOSO",
+        "city": "Jakarta",
+    },
 }
-TRANSFER_OK = {
-    "responseCode": "2004300",
-    "responseMessage": "Successful",
-    "referenceNo": "DK0018353",
-    "partnerReferenceNo": "WDR-20261115-000001",
+
+
+def remit_ok(transaction_status="50", response_code="00", response_msg="Transfer Approve"):
+    return {
+        "status": 0,
+        "message": "Remit accepted",
+        "remit": {
+            "paymentData": {
+                "channelCode": "07",
+                "inquiryId": "I089180149940",
+                "currency": "IDR",
+                "amount": "97500",
+                "responseCode": response_code,
+                "responseMsg": response_msg,
+            },
+            "transactionId": "DK0252106",
+            "transactionStatus": transaction_status,
+        },
+    }
+
+
+REMIT_ALREADY_PROCESSED = {
+    "status": 0,
+    "message": "Pass",
+    "remit": {"transactionId": "DK0252106"},
+    "warning": "Inquiry Process has been processed",
 }
+
+
+def transaction_info(status=50, reference_message="Transfer Approve"):
+    return {
+        "transaction": {
+            "id": "DK0252106",
+            "inquiryId": "I089180149940",
+            "sendTrxId": "WDR-20261115-000001",
+            "status": status,
+            "channel": {"code": "07", "name": "Bank Deposit"},
+            "sender": {
+                "firstName": "Classping",
+                # The doc's sample nests fund under the sender block.
+                "fund": {
+                    "destination": {"currency": "IDR", "amount": 97500},
+                    "fees": {"total": 6500, "currency": "IDR"},
+                },
+            },
+            "transactionlog": {
+                "status": 0,
+                "statusMessage": "Processed",
+                "referenceStatus": "00",
+                "referenceMessage": reference_message,
+            },
+        },
+        "status": 0,
+        "message": "Transaction info success",
+    }
 
 
 class SigningTests(unittest.TestCase):
@@ -140,22 +198,23 @@ class SigningTests(unittest.TestCase):
         components = signing.checkout_components("c", "r", "t", "/orders/v1/status/INV-1")
         self.assertNotIn("Digest", components)
 
-    def test_snap_string_to_sign(self):
-        body = '{"a":1}'
-        self.assertEqual(
-            signing.snap_string_to_sign("post", "/p", "TOKEN", body, "2026-11-15T10:00:00+07:00"),
-            "POST:/p:TOKEN:{}:2026-11-15T10:00:00+07:00".format(hashlib.sha256(body.encode()).hexdigest()),
-        )
+    def test_kirimdoku_signature_matches_documented_algorithm(self):
+        # AES/ECB/PKCS5Padding over agentKey + requestId, base64 encoded.
+        cipher = Cipher(algorithms.AES(DOKU_ENCRYPTION_KEY.encode()), modes.ECB()).decryptor()
+        signature = signing.kirimdoku_signature(DOKU_AGENT_KEY, "req-1", DOKU_ENCRYPTION_KEY)
+        padded = cipher.update(base64.b64decode(signature)) + cipher.finalize()
+        unpadder = sym_padding.PKCS7(128).unpadder()
+        self.assertEqual(unpadder.update(padded) + unpadder.finalize(), (DOKU_AGENT_KEY + "req-1").encode())
 
-    def test_token_signature_verifies_with_public_key(self):
-        signature = signing.token_signature("client", "2026-11-15T10:00:00+07:00", key_pair("merchant")[0])
-        key_pair("merchant")[1].verify(
-            base64.b64decode(signature), b"client|2026-11-15T10:00:00+07:00", padding.PKCS1v15(), hashes.SHA256()
-        )
+    def test_kirimdoku_signature_verification(self):
+        signature = signing.kirimdoku_signature(DOKU_AGENT_KEY, "req-1", DOKU_ENCRYPTION_KEY)
+        self.assertTrue(signing.verify_kirimdoku_signature(DOKU_AGENT_KEY, "req-1", DOKU_ENCRYPTION_KEY, signature))
+        self.assertFalse(signing.verify_kirimdoku_signature(DOKU_AGENT_KEY, "req-2", DOKU_ENCRYPTION_KEY, signature))
+        self.assertFalse(signing.verify_kirimdoku_signature(DOKU_AGENT_KEY, "req-1", "short", signature))
+        self.assertFalse(signing.verify_kirimdoku_signature(DOKU_AGENT_KEY, "req-1", DOKU_ENCRYPTION_KEY, ""))
 
     def test_timestamps(self):
         self.assertEqual(signing.utc_timestamp(NOW), "2026-11-15T03:00:00Z")
-        self.assertEqual(signing.snap_timestamp(NOW), "2026-11-15T10:00:00+07:00")
 
 
 class ChannelTests(unittest.TestCase):
@@ -174,6 +233,8 @@ class ChannelTests(unittest.TestCase):
         provider, _ = make_doku_provider()
         self.assertEqual(provider.get_banks()["BCA"], "BCA")
         self.assertIn("MANDIRI", provider.get_banks())
+        # Not in KIRIMDOKU's bank list: not offered.
+        self.assertNotIn("BISNIS_INTERNASIONAL", provider.get_banks())
 
     def test_withdrawal_rules_need_fee(self):
         provider, _ = make_doku_provider()
@@ -334,272 +395,360 @@ class PaymentCallbackTests(unittest.TestCase):
             self.provider.parse_billing_callback(self.raw, {"X-SIGNATURE": "abc", "X-TIMESTAMP": "t"})
 
 
+def auth_headers(call):
+    headers = call["headers"]
+    return headers.get("agentKey"), headers.get("requestId"), headers.get("signature")
+
+
 class TransferTests(unittest.TestCase):
     def provider(self, *responses, **overrides):
         return make_doku_provider(*responses, disbursement_fee=Decimal("2500"), **overrides)
 
-    def test_inquiry_then_transfer(self):
-        provider, session = self.provider(
-            doku_token_response(), FakeResponse(200, INQUIRY_OK), FakeResponse(200, TRANSFER_OK)
-        )
+    def test_inquiry_then_remit(self):
+        provider, session = self.provider(FakeResponse(200, INQUIRY_OK), FakeResponse(200, remit_ok()))
         result = provider.transfer_balance(transfer_request())
 
-        self.assertEqual(result.status, TransferStatus.SUCCESS)
-        self.assertEqual(result.provider_transfer_id, "WDR-20261115-000001|014|1234512345")
-        self.assertEqual(result.fee, Decimal("2500.00"))
-        self.assertEqual(result.amount_received, Decimal("97500"))
-
-        token_call, inquiry_call, transfer_call = session.calls
-        self.assertTrue(token_call["url"].endswith("/authorization/v1/access-token/b2b"))
-        self.assertEqual(token_call["headers"]["X-CLIENT-KEY"], DOKU_CLIENT_ID)
+        inquiry_call, remit_call = session.calls
+        self.assertEqual(inquiry_call["url"], "https://staging.doku.com/apikirimdoku/cashin/inquiry")
+        self.assertEqual(remit_call["url"], "https://staging.doku.com/apikirimdoku/cashin/remit")
+        for call in session.calls:
+            agent_key, request_id, signature = auth_headers(call)
+            self.assertEqual(agent_key, DOKU_AGENT_KEY)
+            self.assertEqual(signature, signing.kirimdoku_signature(DOKU_AGENT_KEY, request_id, DOKU_ENCRYPTION_KEY))
+        self.assertNotEqual(auth_headers(inquiry_call)[1], auth_headers(remit_call)[1])
 
         inquiry = json.loads(inquiry_call["data"])
-        self.assertEqual(inquiry["beneficiaryBankCode"], "014")
-        self.assertEqual(inquiry["amount"], {"value": "97500.00", "currency": "IDR"})
-        self.assertEqual(inquiry["additionalInfo"]["senderCountryCode"], "ID")
-
-        transfer = json.loads(transfer_call["data"])
-        self.assertEqual(transfer["sessionId"], "SESSION-1")
-        self.assertEqual(transfer["partnerReferenceNo"], "WDR-20261115-000001")
-        self.assertEqual(transfer["amount"]["value"], "97500.00")
-        info = transfer["additionalInfo"]
-        self.assertEqual((info["beneficiaryFirstName"], info["beneficiaryLastName"]), ("BUDI", "SANTOSO"))
-        self.assertEqual(info["beneficiaryPhoneNumber"], "6281200000000")
-        self.assertEqual(info["senderPersonalIdType"], "KTP")
-        self.assertNotIn("channelCode", info)
-
-        headers = transfer_call["headers"]
-        self.assertEqual(headers["Authorization"], "Bearer token-abc")
-        self.assertTrue(headers["X-EXTERNAL-ID"].isdigit())
+        self.assertEqual(inquiry["channel"], {"code": "07"})
+        self.assertEqual(inquiry["senderAmount"], 97500)  # 100000 - Classping's 2500 fee
         self.assertEqual(
-            headers["X-SIGNATURE"],
-            signing.snap_signature(
-                DOKU_SECRET_KEY, "POST", "/snap/v1.1/emoney/transfer-bank", "token-abc",
-                transfer_call["data"].decode(), headers["X-TIMESTAMP"],
-            ),
+            inquiry["beneficiaryAccount"],
+            {
+                "bank": {"code": "CENAIDJA", "countryCode": "ID", "id": "014", "name": "Bank Central Asia BCA"},
+                "city": "Jakarta",
+                "name": "Budi Santoso",
+                "number": "1234512345",
+            },
         )
+        self.assertNotIn("agentKey", inquiry)
 
-    def test_token_is_reused(self):
-        provider, session = self.provider(
-            doku_token_response(), FakeResponse(200, INQUIRY_OK), FakeResponse(200, TRANSFER_OK),
-            FakeResponse(200, INQUIRY_OK), FakeResponse(200, TRANSFER_OK),
+        remit = json.loads(remit_call["data"])
+        self.assertEqual(remit["inquiry"], {"idToken": "I089180149940"})
+        self.assertEqual(remit["senderAmount"], 97500)
+        self.assertEqual(remit["sendTrxId"], "WDR-20261115-000001")
+        self.assertEqual(remit["beneficiaryCity"], "Jakarta")
+        self.assertEqual(remit["sender"]["firstName"], "Classping")
+        self.assertEqual(remit["sender"]["birthDate"], "1990-01-01")
+        self.assertEqual(remit["sender"]["personalIdType"], "KTP")
+        self.assertEqual(remit["sender"]["personalId"], "3171000000000001")
+        # The holder name returned by the inquiry, split in two.
+        self.assertEqual(remit["beneficiary"]["firstName"], "BUDI")
+        self.assertEqual(remit["beneficiary"]["lastName"], "SANTOSO")
+        self.assertEqual(remit["beneficiary"]["phoneNumber"], "6281200000000")
+        self.assertEqual(remit["beneficiaryAccount"]["name"], "BUDI SANTOSO")
+
+        self.assertEqual(result.status, TransferStatus.SUCCESS)
+        self.assertEqual(result.provider_transfer_id, "DK0252106")
+        self.assertEqual(result.provider_status_code, "50")
+        self.assertEqual(result.fee, Decimal("6500"))
+        self.assertEqual(result.amount_received, Decimal("97500"))
+        self.assertEqual(result.provider_message, "Transfer Approve")
+
+    def test_accepted_remit_declined_by_bank_is_failed(self):
+        provider, _ = self.provider(
+            FakeResponse(200, INQUIRY_OK),
+            FakeResponse(200, remit_ok("35", "25", "Transfer Decline")),
         )
-        provider.transfer_balance(transfer_request())
-        provider.transfer_balance(transfer_request(reference_no="WDR-2"))
-        self.assertEqual(len(session.calls), 5)
+        result = provider.transfer_balance(transfer_request())
+        self.assertEqual(result.status, TransferStatus.FAILED)
+        self.assertEqual(result.provider_message, "Transfer Decline")
+        self.assertEqual(result.provider_transfer_id, "DK0252106")
 
-    def test_rejected_token_is_renewed_once(self):
+    def test_unpaid_remit_is_processing(self):
+        provider, _ = self.provider(FakeResponse(200, INQUIRY_OK), FakeResponse(200, remit_ok("20")))
+        self.assertEqual(provider.transfer_balance(transfer_request()).status, TransferStatus.PROCESSING)
+
+    def test_unknown_remit_status_needs_review(self):
+        provider, _ = self.provider(FakeResponse(200, INQUIRY_OK), FakeResponse(200, remit_ok("77")))
+        result = provider.transfer_balance(transfer_request())
+        self.assertEqual(result.status, TransferStatus.PROCESSING)
+        self.assertTrue(result.needs_review)
+
+    def test_inquiry_failures_send_nothing(self):
+        cases = [
+            ({"status": "1", "message": "Transfer Inquiry Decline"}, InvalidDestinationAccount),
+            ({"status": 11, "message": "Invalid parameters"}, ProviderRejected),
+            ({"status": 9, "message": "Unathorized access"}, ProviderAccessDenied),
+            ({"status": -1, "message": "Temporary unavailable"}, ProviderRejected),
+            # Seen on staging: 91 for an amount below KIRIMDOKU's minimum.
+            ({"status": 91, "message": "Receiving amount not exceeding minimum limit"}, ProviderRejected),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                provider, session = self.provider(FakeResponse(200, body))
+                with self.assertRaises(error):
+                    provider.transfer_balance(transfer_request())
+                self.assertEqual(len(session.calls), 1)
+
+    def test_unanswered_inquiry_is_a_rejection(self):
+        provider, _ = self.provider(requests.Timeout("slow"))
+        with self.assertRaises(ProviderRejected):
+            provider.transfer_balance(transfer_request())
+
+    def test_remit_refusals(self):
+        cases = [
+            ({"status": 13, "message": "Invalid Amount"}, ProviderRejected),
+            ({"status": 11, "message": "Invalid paramters"}, ProviderRejected),
+            ({"status": 91, "message": "Access blocked"}, ProviderAccessDenied),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                provider, session = self.provider(FakeResponse(200, INQUIRY_OK), FakeResponse(200, body))
+                with self.assertRaises(error):
+                    provider.transfer_balance(transfer_request())
+                self.assertEqual(len(session.calls), 2)
+
+    def test_lost_remit_is_sent_again_with_the_same_id_token(self):
         provider, session = self.provider(
-            doku_token_response(),
-            FakeResponse(401, {"responseCode": "4014201", "responseMessage": "Invalid Token (B2B)"}),
-            doku_token_response(), FakeResponse(200, INQUIRY_OK), FakeResponse(200, TRANSFER_OK),
+            FakeResponse(200, INQUIRY_OK), requests.Timeout("slow"), FakeResponse(200, REMIT_ALREADY_PROCESSED)
+        )
+        result = provider.transfer_balance(transfer_request())
+        first, second = (json.loads(call["data"]) for call in session.calls[1:])
+        self.assertEqual(first, second)
+        self.assertEqual(result.provider_transfer_id, "DK0252106")
+        self.assertEqual(result.status, TransferStatus.PROCESSING)
+        self.assertEqual(result.provider_message, "Inquiry Process has been processed")
+
+    def test_remit_internal_error_is_sent_again(self):
+        provider, _ = self.provider(
+            FakeResponse(200, INQUIRY_OK), FakeResponse(200, {"status": -1, "message": "Internal error"}),
+            FakeResponse(200, remit_ok()),
         )
         self.assertEqual(provider.transfer_balance(transfer_request()).status, TransferStatus.SUCCESS)
 
-    def test_pending_transfer(self):
+    def test_unknown_outcome_carries_the_id_token(self):
+        for retry in (requests.Timeout("slow"), FakeResponse(502, text="Bad Gateway"),
+                      FakeResponse(200, {"status": 11, "message": "Invalid parameters"})):
+            with self.subTest(retry=retry):
+                provider, _ = self.provider(FakeResponse(200, INQUIRY_OK), requests.Timeout("slow"), retry)
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    provider.transfer_balance(transfer_request())
+                self.assertEqual(caught.exception.provider_transfer_id, "I089180149940")
+
+    def test_accepted_without_transaction_id_is_unknown(self):
         provider, _ = self.provider(
-            doku_token_response(), FakeResponse(200, INQUIRY_OK),
-            FakeResponse(202, {"responseCode": "2024300", "responseMessage": "Transaction still on process"}),
+            FakeResponse(200, INQUIRY_OK), FakeResponse(200, {"status": 0, "message": "Remit accepted"}),
+            FakeResponse(200, {"status": 0, "message": "Remit accepted"}),
         )
-        result = provider.transfer_balance(transfer_request())
-        self.assertEqual(result.status, TransferStatus.PROCESSING)
-        self.assertTrue(result.provider_transfer_id)
-
-    def test_business_errors(self):
-        cases = {
-            "4034314": InsufficientProviderBalance,
-            "4044311": InvalidDestinationAccount,
-            "4094301": DuplicateTransfer,
-            "4034303": ProviderRejected,
-            "5004301": ProviderUnavailable,
-            "5044300": ProviderUnavailable,
-        }
-        for code, error in cases.items():
-            provider, _ = self.provider(
-                doku_token_response(), FakeResponse(200, INQUIRY_OK),
-                FakeResponse(400, {"responseCode": code, "responseMessage": "x"}),
-            )
-            with self.assertRaises(error, msg=code):
-                provider.transfer_balance(transfer_request())
-
-    def test_inquiry_failures_send_nothing(self):
-        provider, session = self.provider(
-            doku_token_response(), FakeResponse(404, {"responseCode": "4044211", "responseMessage": "Invalid Account"})
-        )
-        with self.assertRaises(InvalidDestinationAccount):
-            provider.transfer_balance(transfer_request())
-        self.assertEqual(len(session.calls), 2)
-
-        provider, _ = self.provider(doku_token_response(), requests.Timeout("slow"))
-        with self.assertRaises(ProviderRejected) as ctx:
-            provider.transfer_balance(transfer_request())
-        self.assertNotIsInstance(ctx.exception, ProviderUnavailable)
-
-    def test_transfer_timeout_is_unknown(self):
-        provider, _ = self.provider(doku_token_response(), FakeResponse(200, INQUIRY_OK), requests.Timeout("slow"))
         with self.assertRaises(ProviderUnavailable):
             provider.transfer_balance(transfer_request())
 
     def test_unsupported_bank(self):
         provider, session = self.provider()
         with self.assertRaises(InvalidDestinationAccount):
-            provider.transfer_balance(transfer_request(bank_code="GOPAY"))
+            provider.transfer_balance(transfer_request(bank_code="BISNIS_INTERNASIONAL"))
+        self.assertEqual(session.calls, [])
+
+    def test_amount_must_cover_fee(self):
+        provider, session = self.provider()
+        with self.assertRaises(ProviderRejected):
+            provider.transfer_balance(transfer_request(amount=Decimal("2500")))
         self.assertEqual(session.calls, [])
 
     def test_sender_identity_required(self):
-        provider, _ = self.provider(sender_id_number="")
-        with self.assertRaises(ProviderNotConfigured):
+        provider, session = self.provider(sender_birth_date="")
+        with self.assertRaises(ProviderNotConfigured) as caught:
             provider.transfer_balance(transfer_request())
+        self.assertIn("DOKU_SENDER_BIRTH_DATE", caught.exception.message)
+        self.assertEqual(session.calls, [])
 
-    def test_channel_code_sent_when_configured(self):
-        provider, session = self.provider(
-            doku_token_response(), FakeResponse(200, INQUIRY_OK), FakeResponse(200, TRANSFER_OK),
-            payout_channel_code="11",
-        )
-        provider.transfer_balance(transfer_request())
-        self.assertEqual(session.last_json()["additionalInfo"]["channelCode"], "11")
-
-    def test_token_refused(self):
-        provider, _ = self.provider(FakeResponse(401, {"responseCode": "4017300", "responseMessage": "Unauthorized. Signature"}))
-        with self.assertRaises(ProviderAccessDenied):
+    def test_credentials_required(self):
+        provider, session = self.provider(payout_encryption_key="")
+        with self.assertRaises(ProviderNotConfigured) as caught:
             provider.transfer_balance(transfer_request())
+        self.assertIn("DOKU_PAYOUT_ENCRYPTION_KEY", caught.exception.message)
+        self.assertEqual(session.calls, [])
+
+    def test_withdrawal_phone_used_for_beneficiary(self):
+        provider, session = self.provider(FakeResponse(200, INQUIRY_OK), FakeResponse(200, remit_ok()))
+        provider.transfer_balance(transfer_request(phone="+62 811-1111-111"))
+        self.assertEqual(session.last_json()["beneficiary"]["phoneNumber"], "628111111111")
 
 
 class TransferStatusTests(unittest.TestCase):
-    TRANSFER_ID = "WDR-20261115-000001|014|1234512345"
-
-    def status(self, latest):
-        provider, session = make_doku_provider(
-            doku_token_response(),
-            FakeResponse(200, {
-                "responseCode": "2005300", "responseMessage": "Successful",
-                "originalPartnerReferenceNo": "WDR-20261115-000001", "latestTransactionStatus": latest,
-            }),
-        )
-        return provider.get_transfer_status(self.TRANSFER_ID), session
-
     def test_status_mapping(self):
-        expected = {"00": TransferStatus.SUCCESS, "03": TransferStatus.PROCESSING,
-                    "04": TransferStatus.FAILED, "06": TransferStatus.FAILED}
-        for latest, status in expected.items():
-            self.assertEqual(self.status(latest)[0].status, status, latest)
+        cases = {
+            50: TransferStatus.SUCCESS,
+            35: TransferStatus.FAILED,
+            40: TransferStatus.FAILED,
+            41: TransferStatus.FAILED,
+            64: TransferStatus.FAILED,
+            0: TransferStatus.PROCESSING,
+            10: TransferStatus.PROCESSING,
+            20: TransferStatus.PROCESSING,
+            30: TransferStatus.PROCESSING,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(status=raw):
+                provider, _ = make_doku_provider(FakeResponse(200, transaction_info(raw)))
+                result = provider.get_transfer_status("DK0252106")
+                self.assertEqual(result.status, expected)
+                self.assertFalse(result.needs_review)
 
-    def test_request_carries_bank_and_account(self):
-        _, session = self.status("00")
-        self.assertEqual(session.last_json(), {
-            "originalPartnerReferenceNo": "WDR-20261115-000001",
-            "serviceCode": "43",
-            "beneficiaryAccountNumber": "1234512345",
-            "beneficiaryBankCode": "014",
-        })
+    def test_request_and_result(self):
+        provider, session = make_doku_provider(FakeResponse(200, transaction_info()))
+        result = provider.get_transfer_status("I089180149940")
+        call = session.calls[0]
+        self.assertEqual(call["url"], "https://staging.doku.com/apikirimdoku/transaction/info")
+        self.assertEqual(session.last_json(), {"transactionId": "I089180149940"})
+        self.assertEqual(auth_headers(call)[0], DOKU_AGENT_KEY)
+        self.assertEqual(result.provider_transfer_id, "I089180149940")
+        self.assertEqual(result.reference_no, "WDR-20261115-000001")
+        self.assertEqual(result.fee, Decimal("6500"))
+        self.assertEqual(result.amount_received, Decimal("97500"))
+        self.assertEqual(result.provider_message, "Transfer Approve")
 
     def test_unknown_status_needs_review(self):
-        result, _ = self.status("99")
+        provider, _ = make_doku_provider(FakeResponse(200, transaction_info(77)))
+        result = provider.get_transfer_status("DK0252106")
         self.assertEqual(result.status, TransferStatus.PROCESSING)
         self.assertTrue(result.needs_review)
 
-    def test_not_found(self):
-        provider, _ = make_doku_provider(
-            doku_token_response(), FakeResponse(404, {"responseCode": "4045301", "responseMessage": "Not Found"})
-        )
-        with self.assertRaises(TransferNotFound):
-            provider.get_transfer_status(self.TRANSFER_ID)
+    def test_errors(self):
+        cases = [
+            ({"status": 21, "message": "transactionId not found"}, TransferNotFound),
+            ({"status": 9, "message": "Unathorized access"}, ProviderAccessDenied),
+            ({"status": 11, "message": "Invalid parameters"}, ProviderUnavailable),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                provider, _ = make_doku_provider(FakeResponse(200, body))
+                with self.assertRaises(error):
+                    provider.get_transfer_status("DK0252106")
 
-    def test_malformed_id(self):
-        provider, _ = make_doku_provider()
+    def test_unparseable_response(self):
+        provider, _ = make_doku_provider(FakeResponse(502, text="Bad Gateway"))
+        with self.assertRaises(ProviderUnavailable):
+            provider.get_transfer_status("DK0252106")
+
+    def test_empty_id(self):
+        provider, session = make_doku_provider()
         with self.assertRaises(TransferNotFound):
-            provider.get_transfer_status("DK0018353")
+            provider.get_transfer_status("")
+        self.assertEqual(session.calls, [])
 
 
 class TransferCallbackTests(unittest.TestCase):
-    def headers(self, agent_key=DOKU_AGENT_KEY):
-        return {"requestId": "req-1", "agentKey": agent_key, "signature": "x", "Content-Type": "application/json"}
-
     def body(self, **fields):
         values = {
-            "sendTrxId": "WDR-20261115-000001", "transactionId": "DK0018353", "invoiceNumber": "I0887",
-            "transactionStatus": "50", "activityCode": "200", "message": "Transaction is Success",
-            "processDate": "2026-11-15T07:30:12", "createdTime": "1699520040340",
+            "activityCode": "200",
+            "transactionId": "DK0802623",
+            "processDate": 1548322727830,
+            "message": "Transaction is refunded",
         }
         values.update(fields)
         return json.dumps(values).encode()
 
-    def test_unpaid_to_success(self):
+    def test_refund_notification(self):
         provider, _ = make_doku_provider()
-        result = provider.parse_transfer_callback(self.body(), self.headers())
-        self.assertEqual(result.reference_no, "WDR-20261115-000001")
-        self.assertEqual(result.status, TransferStatus.SUCCESS)
-        body, headers = provider.callback_reply("disbursement", result)
-        self.assertEqual(body, {"responseCode": "00", "responseMessage": "Successfully processed",
-                                "status": True, "transactionId": "DK0018353"})
+        result = provider.parse_transfer_callback(self.body(), kirimdoku_notify_headers())
+        self.assertEqual(result.provider_transfer_id, "DK0802623")
+        self.assertEqual(result.status, TransferStatus.FAILED)
+        self.assertEqual(result.provider_status_code, "40")
+        self.assertFalse(result.needs_review)
 
-    def test_failed_and_refund(self):
+    def test_transaction_status_is_mapped(self):
         provider, _ = make_doku_provider()
-        self.assertEqual(
-            provider.parse_transfer_callback(self.body(transactionStatus="35"), self.headers()).status,
-            TransferStatus.FAILED,
+        result = provider.parse_transfer_callback(
+            self.body(activityCode="", message="Transaction is Success", transactionStatus="50",
+                      sendTrxId="WDR-20261115-000001"),
+            kirimdoku_notify_headers(),
         )
-        refund = json.dumps({"transactionId": "DK1", "activityCode": "200", "message": "Transaction is Refunded",
-                             "processDate": "2026-11-15T07:30:12"}).encode()
-        self.assertEqual(provider.parse_transfer_callback(refund, self.headers()).status, TransferStatus.FAILED)
+        self.assertEqual(result.status, TransferStatus.SUCCESS)
+        self.assertEqual(result.reference_no, "WDR-20261115-000001")
 
-    def test_wrong_agent_key_rejected(self):
+    def test_unknown_activity_needs_review(self):
         provider, _ = make_doku_provider()
-        with self.assertRaises(InvalidCallback):
-            provider.parse_transfer_callback(self.body(), self.headers(agent_key="nope"))
+        result = provider.parse_transfer_callback(
+            self.body(activityCode="999", message="Something else"), kirimdoku_notify_headers()
+        )
+        self.assertEqual(result.status, TransferStatus.PROCESSING)
+        self.assertTrue(result.needs_review)
 
-    def test_agent_key_must_be_configured(self):
-        provider, _ = make_doku_provider(payout_agent_key="")
+    def test_bad_signature_or_agent_key_rejected(self):
+        provider, _ = make_doku_provider()
+        bad = [
+            kirimdoku_notify_headers(encryption_key="otherkey12345678"),
+            kirimdoku_notify_headers(agent_key="A99999"),
+            dict(kirimdoku_notify_headers(), signature=""),
+        ]
+        for headers in bad:
+            with self.subTest(headers=headers):
+                with self.assertRaises(InvalidCallback):
+                    provider.parse_transfer_callback(self.body(), headers)
+
+    def test_credentials_must_be_configured(self):
+        provider, _ = make_doku_provider(payout_encryption_key="")
         with self.assertRaises(ProviderNotConfigured):
-            provider.parse_transfer_callback(self.body(), self.headers())
+            provider.parse_transfer_callback(self.body(), kirimdoku_notify_headers())
 
     def test_other_providers_rejected(self):
         provider, _ = make_doku_provider()
         with self.assertRaises(InvalidCallback):
-            provider.parse_transfer_callback(self.body(), {"X-SIGNATURE": "a"})
+            provider.parse_transfer_callback(self.body(), {"X-SIGNATURE": "x", "X-TIMESTAMP": "t"})
 
-    def test_reference_fallback_and_echoed_beneficiary(self):
+    def test_missing_transaction_id(self):
         provider, _ = make_doku_provider()
-        body = json.loads(self.body())
-        del body["sendTrxId"]
-        body.update(partnerReferenceNo="WDR-20261115-000001", beneficiaryBankCode="014",
-                    beneficiaryAccountNumber="1234512345")
-        result = provider.parse_transfer_callback(json.dumps(body).encode(), self.headers())
-        self.assertEqual(result.reference_no, "WDR-20261115-000001")
-        # Same id as the transfer response / transfer_id_for, so it matches provider_disbursement_id.
-        self.assertEqual(result.provider_transfer_id, provider.transfer_id_for(transfer_request()))
+        with self.assertRaises(InvalidCallback):
+            provider.parse_transfer_callback(self.body(transactionId=""), kirimdoku_notify_headers())
 
     def test_callbacks_need_confirmation(self):
         provider, _ = make_doku_provider()
         self.assertTrue(provider.confirm_transfer_callbacks)
 
+    def test_reply_echoes_transaction_id(self):
+        provider, _ = make_doku_provider()
+        result = provider.parse_transfer_callback(self.body(), kirimdoku_notify_headers())
+        body, headers = provider.callback_reply("disbursement", result=result)
+        self.assertEqual(body["transactionId"], "DK0802623")
+        self.assertEqual(body["responseCode"], "00")
+        self.assertEqual(headers, {})
+
 
 class TransferIdTests(unittest.TestCase):
-    def test_derived_from_request(self):
+    def test_not_derivable(self):
         provider, _ = make_doku_provider()
-        self.assertEqual(provider.transfer_id_for(transfer_request()), "WDR-20261115-000001|014|1234512345")
-
-    def test_unknown_bank_has_none(self):
-        provider, _ = make_doku_provider()
-        self.assertIsNone(provider.transfer_id_for(transfer_request(bank_code="NOPE")))
+        self.assertIsNone(provider.transfer_id_for(transfer_request()))
 
 
-class BalanceTests(unittest.TestCase):
+class BalanceAndPingTests(unittest.TestCase):
     def test_balance(self):
-        provider, session = make_doku_provider(
-            doku_token_response(),
-            FakeResponse(200, {
-                "responseCode": "2001100", "responseMessage": "Successful", "accountNo": "1000000001",
-                "accountInfos": {"avaliableBalance": {"value": "5000000.00", "currency": "IDR"},
-                                 "holdAmount": {"value": "25000.00", "currency": "IDR"}},
-            }),
-        )
+        provider, session = make_doku_provider(FakeResponse(200, {
+            "status": 0,
+            "message": "Check balance success",
+            "balance": {"corporateName": "ABC Corp (TEST)", "creditLimit": 0, "creditAlertLimit": 0,
+                        "creditLastBalance": 1500000},
+        }))
         balance = provider.get_balance()
-        self.assertEqual(balance.available, Decimal("5000000.00"))
-        self.assertEqual(balance.pending, Decimal("25000.00"))
-        self.assertEqual(session.last_json(), {"accountNo": "1000000001"})
+        self.assertEqual(balance.available, Decimal("1500000"))
+        self.assertEqual(balance.pending, Decimal("0"))
+        call = session.calls[0]
+        self.assertEqual(call["url"], "https://staging.doku.com/apikirimdoku/checkbalance")
+        body = session.last_json()
+        # checkbalance takes the auth fields in the body.
+        self.assertEqual(body["agentKey"], DOKU_AGENT_KEY)
+        self.assertEqual(
+            body["signature"], signing.kirimdoku_signature(DOKU_AGENT_KEY, body["requestId"], DOKU_ENCRYPTION_KEY)
+        )
+        self.assertNotIn("signature", call["headers"])
 
-    def test_account_required(self):
-        provider, _ = make_doku_provider(payout_account_no="")
-        with self.assertRaises(ProviderNotConfigured):
-            provider.get_balance()
+    def test_ping(self):
+        provider, session = make_doku_provider(FakeResponse(200, {"status": 0, "message": "Ok"}))
+        self.assertTrue(provider.ping())
+        self.assertEqual(session.calls[0]["url"], "https://staging.doku.com/apikirimdoku/ping")
+
+    def test_unauthorized(self):
+        for method in ("ping", "get_balance"):
+            with self.subTest(method=method):
+                provider, _ = make_doku_provider(FakeResponse(200, {"status": 9, "message": "Unathorized access"}))
+                with self.assertRaises(ProviderAccessDenied):
+                    getattr(provider, method)()

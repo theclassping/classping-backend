@@ -37,9 +37,16 @@ class ProviderUnavailable(PaymentAggregatorError):
 
     The outcome of the request is UNKNOWN: callers must not assume it failed
     (e.g. never reverse a withdrawal on this error).
+
+    ``provider_transfer_id``: when the provider already gave an id that can
+    check the outcome later (e.g. KIRIMDOKU's inquiry idToken), else "".
     """
 
     code = "PROVIDER_UNAVAILABLE"
+
+    def __init__(self, message="", *, provider_transfer_id="", **kwargs):
+        super().__init__(message, **kwargs)
+        self.provider_transfer_id = provider_transfer_id
 
 
 class ProviderAccessDenied(PaymentAggregatorError):

@@ -1,9 +1,9 @@
 """
-DOKU (Checkout + Kirim DOKU): Classping's rates and account settings.
+DOKU (Checkout + KIRIMDOKU API v2): Classping's rates and account settings.
 
 Env: DOKU_ENV, DOKU_CLIENT_ID, DOKU_SECRET_KEY, DOKU_RETURN_URL, and for
-payouts CLASSPING_DOKU_PRIVATE_KEY, DOKU_SENDER_* , DOKU_PAYOUT_AGENT_KEY,
-DOKU_PAYOUT_ACCOUNT_NO (see payment_aggregator.providers.doku.config).
+payouts DOKU_PAYOUT_AGENT_KEY, DOKU_PAYOUT_ENCRYPTION_KEY, DOKU_SENDER_*
+(see payment_aggregator.providers.doku.config).
 
 Checkout with one payment method per order: the parent pays the channel fee
 on top of the bill, so the channel must be known before the order is created.
@@ -64,16 +64,12 @@ CHANNEL_FLAT_FEES = {
     "CREDIT_CARD": MDR_CARD_FLAT,
 }
 
-# Fee per Kirim DOKU transfer: Classping's general rate for every provider
+# Fee per KIRIMDOKU transfer: Classping's general rate for every provider
 # (see constants.DISBURSEMENT_FEE). The branch account receives amount - fee.
 DISBURSEMENT_FEE = GENERAL_DISBURSEMENT_FEE
 
 
 # --- Account ---------------------------------------------------------------
-
-# Env var holding Classping's own RSA private key (PEM) for the Kirim DOKU
-# access token; its public key is uploaded to the DOKU dashboard.
-PRIVATE_KEY_ENV = "CLASSPING_DOKU_PRIVATE_KEY"
 
 # Path of our payment webhook (sent with every order as
 # override_notification_url); DOKU_NOTIFY_URL overrides the full URL.
@@ -84,7 +80,6 @@ def build():
     """Env: DOKU_* (see payment_aggregator.providers.doku.config). The notify
     URL defaults to SITE_URL + NOTIFY_PATH."""
     config = DokuConfig.from_env(
-        private_key_env=PRIVATE_KEY_ENV,
         default_notify_url=settings.SITE_URL.rstrip("/") + NOTIFY_PATH,
     )
     return DokuProvider(

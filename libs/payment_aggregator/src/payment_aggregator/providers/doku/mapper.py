@@ -20,8 +20,6 @@ from payment_aggregator.base import (
 )
 from payment_aggregator.exceptions import (
     BillingNotFound,
-    DuplicateTransfer,
-    InsufficientProviderBalance,
     InvalidAmount,
     InvalidDestinationAccount,
     ProviderAccessDenied,
@@ -42,11 +40,6 @@ def whole_rupiah(amount):
     if value != value.to_integral_value():
         raise InvalidAmount("Amount must be whole rupiah")
     return int(value)
-
-
-def money(amount):
-    """SNAP Money: {"value": "10000.00", "currency": "IDR"}."""
-    return {"value": "{:.2f}".format(whole_rupiah(amount)), "currency": c.CURRENCY}
 
 
 def decimal_or_none(value):
@@ -74,14 +67,6 @@ def parse_utc(value):
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed
-
-
-def _code(body):
-    return str(body.get("responseCode") or "")
-
-
-def _message(body):
-    return str(body.get("responseMessage") or "")
 
 
 def _digits(value):
@@ -202,222 +187,281 @@ def status_result(status, body):
     return transaction_result(body)
 
 
-# --- payout: Kirim DOKU ---------------------------------------------------
+# --- payout: KIRIMDOKU API v2 ---------------------------------------------
 
 
 def doku_bank(bank_code):
-    bank = c.BANKS.get(bank_code)
+    """(BI bank id, SWIFT code, KIRIMDOKU bank name)."""
+    bank = c.PAYOUT_BANKS.get(bank_code)
     if bank is None:
-        raise InvalidDestinationAccount("Bank {} is not supported by DOKU".format(bank_code))
+        raise InvalidDestinationAccount("Bank {} is not supported by KIRIMDOKU".format(bank_code))
     return bank
 
 
-def transfer_id(reference_no, bank_id, account_number):
-    """provider_transfer_id: Check Status needs our reference AND the
-    beneficiary bank / account, so all three are kept together."""
-    return "{}|{}|{}".format(reference_no, bank_id, account_number)
+def _api_status(body):
+    return str(body.get("status"))
 
 
-def parse_transfer_id(provider_transfer_id):
-    parts = str(provider_transfer_id or "").split("|")
-    if len(parts) != 3 or not all(parts):
-        raise TransferNotFound("Not a DOKU transfer id: {}".format(provider_transfer_id))
-    return parts
+def _api_message(body):
+    return str(body.get("message") or "")
 
 
-def _raise_access_or_unavailable(body, what):
-    code = _code(body)
-    if code.startswith("401"):
-        raise ProviderAccessDenied("DOKU denied the {} ({})".format(what, code), provider_message=_message(body), raw=body)
-    if code.startswith(("5", "202")):
-        raise ProviderUnavailable("DOKU {} outcome unknown ({})".format(what, code), provider_message=_message(body), raw=body)
+def _is_access_denied(body):
+    status = _api_status(body)
+    if status == str(c.API_UNAUTHORIZED):
+        return True
+    message = _api_message(body).lower()
+    return status == str(c.API_BLOCKED) and ("block" in message or "denied" in message or "unauthori" in message)
 
 
-def inquiry_payload(request, config, bank_id, amount):
-    additional = {
-        "beneficiaryBankCode": bank_id,
-        "beneficiaryAccountName": request.account_name[: c.ACCOUNT_NAME_MAX],
-        "senderCountryCode": c.SENDER_COUNTRY_CODE,
-    }
-    if config.payout_channel_code:
-        additional["channelCode"] = config.payout_channel_code
+def _find(data, key):
+    """The first value of ``key`` in nested dicts (KIRIMDOKU nests some
+    blocks differently between samples, e.g. transaction.fund)."""
+    if isinstance(data, dict):
+        if key in data:
+            return data[key]
+        for value in data.values():
+            found = _find(value, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _fund_fee(data):
+    fees = (_find(data, "fund") or {}).get("fees") or {}
+    return decimal_or_none(fees.get("total"))
+
+
+def _fund_destination_amount(data):
+    destination = (_find(data, "fund") or {}).get("destination") or {}
+    return decimal_or_none(destination.get("amount"))
+
+
+_TRX_STATUS = dict(
+    [(code, TransferStatus.PROCESSING) for code in c.TRX_PROCESSING]
+    + [(code, TransferStatus.FAILED) for code in c.TRX_FAILURES]
+    + [(c.TRX_SUCCESS, TransferStatus.SUCCESS)]
+)
+
+
+def _transfer_status(raw_status):
+    """(TransferStatus, needs_review). An unknown value stays processing and
+    is flagged."""
+    if raw_status in _TRX_STATUS:
+        return _TRX_STATUS[raw_status], False
+    return TransferStatus.PROCESSING, True
+
+
+def _beneficiary_account(request, config, bank, name):
+    bank_id, swift, bank_name = bank
     return {
-        "partnerReferenceNo": request.reference_no,
-        "customerNumber": config.sender_phone,
-        "beneficiaryAccountNumber": request.account_number,
-        "beneficiaryBankCode": bank_id,
-        "amount": money(amount),
-        "additionalInfo": additional,
+        "bank": {"code": swift, "countryCode": c.COUNTRY_CODE, "id": bank_id, "name": bank_name},
+        "city": config.beneficiary_city,
+        "name": name[: c.ACCOUNT_NAME_MAX],
+        "number": request.account_number,
     }
+
+
+def _route(amount):
+    return {
+        "beneficiaryCountry": {"code": c.COUNTRY_CODE},
+        "beneficiaryCurrency": {"code": c.CURRENCY},
+        "channel": {"code": c.CHANNEL_BANK_TRANSFER},
+        "senderAmount": whole_rupiah(amount),
+        "senderCountry": {"code": c.COUNTRY_CODE},
+        "senderCurrency": {"code": c.CURRENCY},
+    }
+
+
+def inquiry_payload(request, config, bank, amount):
+    payload = _route(amount)
+    payload["senderNote"] = request.reference_no[: c.NOTE_MAX]
+    payload["beneficiaryAccount"] = _beneficiary_account(request, config, bank, request.account_name)
+    return payload
 
 
 def raise_for_inquiry(body):
-    """Account Inquiry comes before any money moves: every failure means
-    nothing was sent."""
-    code = _code(body)
-    if code == c.RESPONSE_INQUIRY_SUCCESS and body.get("sessionId"):
+    """Inquiry comes before any money moves: every failure means nothing
+    was sent."""
+    if _api_status(body) == str(c.API_OK) and (body.get("inquiry") or {}).get("idToken"):
         return
-    if code.startswith("401"):
-        raise ProviderAccessDenied("DOKU denied the account inquiry ({})".format(code), provider_message=_message(body), raw=body)
-    if code in c.INQUIRY_INVALID_ACCOUNT:
-        raise InvalidDestinationAccount("DOKU: beneficiary account invalid ({})".format(code), provider_message=_message(body), raw=body)
-    raise ProviderRejected("DOKU account inquiry failed ({}); nothing was sent".format(code), provider_message=_message(body), raw=body)
+    status, message = _api_status(body), _api_message(body)
+    if _is_access_denied(body):
+        raise ProviderAccessDenied("KIRIMDOKU denied the inquiry ({})".format(status), provider_message=message, raw=body)
+    if "decline" in message.lower() or status == str(c.API_NOT_FOUND):
+        raise InvalidDestinationAccount(
+            "KIRIMDOKU: beneficiary account invalid ({})".format(status), provider_message=message, raw=body
+        )
+    raise ProviderRejected(
+        "KIRIMDOKU inquiry failed ({}); nothing was sent".format(status), provider_message=message, raw=body
+    )
 
 
-def transfer_payload(request, config, bank, amount, inquiry):
-    bank_id, bank_name = bank
-    account_name = str(inquiry.get("beneficiaryAccountName") or request.account_name)[: c.ACCOUNT_NAME_MAX]
+def inquiry_token(inquiry):
+    return str(inquiry["inquiry"]["idToken"])
+
+
+def inquiry_account_name(inquiry, request):
+    """The holder name the bank returned, else the one entered."""
+    return str((inquiry.get("beneficiaryAccount") or {}).get("name") or request.account_name)
+
+
+def remit_payload(request, config, bank, amount, inquiry):
+    account_name = inquiry_account_name(inquiry, request)
     first, last = split_name(account_name)
-    additional = {
-        "beneficiaryFirstName": first,
-        "beneficiaryLastName": last,
-        "beneficiaryPhoneNumber": _digits(request.phone) or config.sender_phone,
-        "beneficiaryBankName": bank_name,
-        "beneficiaryAccountName": account_name,
-        "senderCountryCode": c.SENDER_COUNTRY_CODE,
-        "senderFirstName": config.sender_first_name,
-        "senderLastName": config.sender_last_name or config.sender_first_name,
-        "senderPersonalId": config.sender_id_number,
-        "senderPersonalIdType": config.sender_id_type,
-        "remark": request.reference_no[: c.REMARK_MAX],
+    sender = {
+        "country": {"code": c.COUNTRY_CODE},
+        "firstName": config.sender_first_name,
+        "lastName": config.sender_last_name or config.sender_first_name,
+        "phoneNumber": _digits(config.sender_phone),
+        "birthDate": config.sender_birth_date,
+        "personalIdType": config.sender_id_type,
+        "personalId": config.sender_id_number,
+        "personalIdCountry": {"code": c.COUNTRY_CODE},
     }
-    if config.payout_channel_code:
-        additional["channelCode"] = config.payout_channel_code
-    return {
-        "partnerReferenceNo": request.reference_no,
-        "customerNumber": config.sender_phone,
-        "beneficiaryAccountNumber": request.account_number,
-        "beneficiaryBankCode": bank_id,
-        "amount": money(amount),
-        "sessionId": str(inquiry["sessionId"]),
-        "additionalInfo": additional,
-    }
+    if config.sender_address:
+        sender["address"] = config.sender_address
+    payload = _route(amount)
+    payload.update(
+        {
+            "inquiry": {"idToken": inquiry_token(inquiry)},
+            "beneficiaryCity": config.beneficiary_city,
+            "senderNote": request.reference_no[: c.NOTE_MAX],
+            # Our reference, echoed by Transaction Info.
+            "sendTrxId": request.reference_no,
+            "sender": sender,
+            "beneficiary": {
+                "country": {"code": c.COUNTRY_CODE},
+                "firstName": first,
+                "lastName": last,
+                "phoneNumber": _digits(request.phone) or _digits(config.sender_phone),
+            },
+            "beneficiaryAccount": _beneficiary_account(request, config, bank, account_name),
+        }
+    )
+    return payload
 
 
-def raise_for_transfer(body):
-    code = _code(body)
-    if code in (c.RESPONSE_TRANSFER_SUCCESS, c.RESPONSE_TRANSFER_PENDING):
+def raise_for_remit(body):
+    """A non-zero status means KIRIMDOKU refused the request (nothing sent),
+    except -1 (internal error): its outcome is unknown."""
+    status = _api_status(body)
+    if status == str(c.API_OK):
         return
-    _raise_access_or_unavailable(body, "transfer")
-    message = _message(body)
-    if code in c.TRANSFER_INSUFFICIENT_FUNDS:
-        raise InsufficientProviderBalance("DOKU balance insufficient ({})".format(code), provider_message=message, raw=body)
-    if code in c.TRANSFER_INVALID_ACCOUNT:
-        raise InvalidDestinationAccount("DOKU: beneficiary account invalid ({})".format(code), provider_message=message, raw=body)
-    if code in c.TRANSFER_DUPLICATE:
-        raise DuplicateTransfer("DOKU: transfer already processed ({})".format(code), provider_message=message, raw=body)
-    raise ProviderRejected("DOKU rejected the transfer ({})".format(code), provider_message=message, raw=body)
+    message = _api_message(body)
+    if status == str(c.API_ERROR):
+        raise ProviderUnavailable("KIRIMDOKU remit outcome unknown ({})".format(status), provider_message=message, raw=body)
+    if _is_access_denied(body):
+        raise ProviderAccessDenied("KIRIMDOKU denied the remit ({})".format(status), provider_message=message, raw=body)
+    raise ProviderRejected("KIRIMDOKU rejected the remit ({})".format(status), provider_message=message, raw=body)
 
 
-def transfer_result(body, inquiry, request, bank_id, amount_sent):
-    code = _code(body)
-    success = code == c.RESPONSE_TRANSFER_SUCCESS
-    fee = decimal_or_none((inquiry.get("additionalInfo") or {}).get("feeAmount"))
+def remit_result(body, inquiry, request, amount_sent):
+    """Remit "accepted" (status 0) is not success: the bank's answer is in
+    remit.transactionStatus (50 paid, 35 declined...). A repeated idToken
+    answers with the transactionId only ("Inquiry Process has been
+    processed"): that stays processing until Transaction Info settles it."""
+    remit = body.get("remit") or {}
+    transaction_id = str(remit.get("transactionId") or "")
+    if not transaction_id:
+        raise ProviderUnavailable("KIRIMDOKU accepted the remit without a transactionId", raw=body)
+    payment = remit.get("paymentData") or {}
+    raw_status = str(remit.get("transactionStatus") or "")
+    if raw_status:
+        status, needs_review = _transfer_status(raw_status)
+    else:
+        status, needs_review = TransferStatus.PROCESSING, False
+    fee = _fund_fee(inquiry)
     return TransferResult(
         reference_no=request.reference_no,
-        provider_transfer_id=transfer_id(request.reference_no, bank_id, request.account_number),
-        status=TransferStatus.SUCCESS if success else TransferStatus.PROCESSING,
-        provider_status_code=code,
-        provider_message=_message(body),
+        provider_transfer_id=transaction_id,
+        status=status,
+        provider_status_code=raw_status,
+        provider_message=str(payment.get("responseMsg") or body.get("warning") or _api_message(body)),
+        needs_review=needs_review,
         amount_requested=Decimal(str(request.amount)),
-        # A zero / missing fee from DOKU is not reported (sandbox sends none).
+        # A zero / missing fee is not reported (staging quotes 0).
         fee=fee if fee else None,
-        amount_received=Decimal(amount_sent),
-        raw={"inquiry": inquiry, "transfer": body},
+        amount_received=_fund_destination_amount(inquiry) or Decimal(amount_sent),
+        raw={"inquiry": inquiry, "remit": body},
     )
 
 
-def status_payload(provider_transfer_id):
-    reference_no, bank_id, account_number = parse_transfer_id(provider_transfer_id)
-    return {
-        "originalPartnerReferenceNo": reference_no,
-        "serviceCode": c.SERVICE_CODE_TRANSFER,
-        "beneficiaryAccountNumber": account_number,
-        "beneficiaryBankCode": bank_id,
-    }
+def info_payload(provider_transfer_id):
+    """Transaction Info takes the transactionId (DK...) or the inquiry
+    idToken (I...)."""
+    if not provider_transfer_id:
+        raise TransferNotFound("No KIRIMDOKU transaction id")
+    return {"transactionId": str(provider_transfer_id)}
 
 
-_STATUS = {
-    c.TRANSFER_STATUS_SUCCESS: TransferStatus.SUCCESS,
-    c.TRANSFER_STATUS_PENDING: TransferStatus.PROCESSING,
-    # Refunded: the money came back to Classping's DOKU balance.
-    c.TRANSFER_STATUS_REFUNDED: TransferStatus.FAILED,
-    c.TRANSFER_STATUS_FAILED: TransferStatus.FAILED,
-}
-
-
-def transfer_status_result(body, provider_transfer_id):
-    code = _code(body)
-    if code == c.RESPONSE_STATUS_NOT_FOUND:
-        raise TransferNotFound("DOKU transfer not found", provider_message=_message(body), raw=body)
-    if code != c.RESPONSE_STATUS_SUCCESS:
-        _raise_access_or_unavailable(body, "status check")
-        raise ProviderUnavailable("DOKU status check failed ({})".format(code), provider_message=_message(body), raw=body)
-    latest = str(body.get("latestTransactionStatus") or "")
-    status = _STATUS.get(latest, TransferStatus.PROCESSING)
+def transaction_info_result(body, provider_transfer_id):
+    status = _api_status(body)
+    message = _api_message(body)
+    if status == str(c.API_NOT_FOUND):
+        raise TransferNotFound("KIRIMDOKU transaction not found", provider_message=message, raw=body)
+    if _is_access_denied(body):
+        raise ProviderAccessDenied("KIRIMDOKU denied the status check ({})".format(status), provider_message=message, raw=body)
+    transaction = body.get("transaction")
+    if status != str(c.API_OK) or not isinstance(transaction, dict):
+        raise ProviderUnavailable("KIRIMDOKU status check failed ({})".format(status), provider_message=message, raw=body)
+    raw_status = str(transaction.get("status") if transaction.get("status") is not None else "")
+    transfer_status, needs_review = _transfer_status(raw_status)
+    log = _find(transaction, "transactionlog") or {}
+    fee = _fund_fee(transaction)
     return TransferResult(
-        reference_no=str(body.get("originalPartnerReferenceNo") or parse_transfer_id(provider_transfer_id)[0]),
+        reference_no=str(transaction.get("sendTrxId") or ""),
         provider_transfer_id=provider_transfer_id,
-        status=status,
-        provider_status_code=latest,
-        provider_message=str(body.get("transactionStatusDesc") or _message(body)),
-        needs_review=latest not in _STATUS,
-        amount_received=decimal_or_none((body.get("additionalInfo") or {}).get("beneficiaryAmount")),
+        status=transfer_status,
+        provider_status_code=raw_status,
+        provider_message=str(log.get("referenceMessage") or log.get("statusMessage") or message),
+        needs_review=needs_review,
+        fee=fee if fee else None,
+        amount_received=_fund_destination_amount(transaction),
         raw=body,
     )
-
-
-_NOTIFY_STATUS = {
-    c.NOTIFY_STATUS_SUCCESS: TransferStatus.SUCCESS,
-    c.NOTIFY_STATUS_FAILED: TransferStatus.FAILED,
-    c.NOTIFY_STATUS_REFUNDED: TransferStatus.FAILED,
-    c.NOTIFY_STATUS_UNPAID: TransferStatus.PROCESSING,
-}
 
 
 def notify_transfer_result(body):
-    """Unpaid / Refund notification -> TransferResult. The Refund
-    notification has no status field; its message says "Refunded"."""
+    """Refund notification (activityCode 200) -> FAILED: the money is back
+    in the KIRIMDOKU deposit. A transactionStatus, if KIRIMDOKU sends one,
+    is mapped like Transaction Info."""
+    transaction_id = str(body.get("transactionId") or "")
     raw_status = str(body.get("transactionStatus") or "")
-    if not raw_status and "refund" in str(body.get("message") or "").lower():
-        raw_status = c.NOTIFY_STATUS_REFUNDED
-    status = _NOTIFY_STATUS.get(raw_status, TransferStatus.PROCESSING)
-    # DOKU does not document which field carries our partnerReferenceNo
-    # (sendTrxId in the samples seen), so every candidate is tried; DOKU's
-    # own transactionId is kept in raw and echoed in the reply.
-    reference_no = ""
-    for key in ("sendTrxId", "partnerReferenceNo", "originalPartnerReferenceNo"):
-        if body.get(key):
-            reference_no = str(body[key])
-            break
-    # With the beneficiary echoed, the id matches provider_disbursement_id
-    # even if the reference field above is not ours.
-    bank_id = str(body.get("beneficiaryBankCode") or "")
-    account_number = str(body.get("beneficiaryAccountNumber") or "")
-    provider_transfer_id = (
-        transfer_id(reference_no, bank_id, account_number) if reference_no and bank_id and account_number else ""
-    )
+    if not raw_status and (
+        str(body.get("activityCode") or "") == c.NOTIFY_ACTIVITY_REFUND
+        or "refund" in str(body.get("message") or "").lower()
+    ):
+        raw_status = c.TRX_REFUNDED
+    status, needs_review = _transfer_status(raw_status)
     return TransferResult(
-        reference_no=reference_no,
-        provider_transfer_id=provider_transfer_id,
+        reference_no=str(body.get("sendTrxId") or ""),
+        provider_transfer_id=transaction_id,
         status=status,
         provider_status_code=raw_status,
         provider_message=str(body.get("message") or ""),
-        needs_review=raw_status not in _NOTIFY_STATUS,
+        needs_review=needs_review,
         raw=body,
     )
 
 
+def raise_for_status(body, what):
+    """ping / checkbalance: anything but status 0 is an error."""
+    status = _api_status(body)
+    if status == str(c.API_OK):
+        return
+    message = _api_message(body)
+    if _is_access_denied(body):
+        raise ProviderAccessDenied("KIRIMDOKU denied the {} ({})".format(what, status), provider_message=message, raw=body)
+    raise ProviderUnavailable("KIRIMDOKU {} failed ({})".format(what, status), provider_message=message, raw=body)
+
+
 def balance_result(body):
-    code = _code(body)
-    if code != c.RESPONSE_BALANCE_SUCCESS:
-        _raise_access_or_unavailable(body, "balance inquiry")
-        raise ProviderUnavailable("DOKU balance inquiry failed ({})".format(code), provider_message=_message(body), raw=body)
-    infos = body.get("accountInfos") or {}
-    # "avaliableBalance" is DOKU's spelling.
-    available = decimal_or_none(infos.get("avaliableBalance") or infos.get("availableBalance"))
+    raise_for_status(body, "balance check")
+    balance = body.get("balance") or {}
+    available = decimal_or_none(balance.get("creditLastBalance"))
     return ProviderBalance(
         available=available if available is not None else Decimal("0"),
-        pending=decimal_or_none(infos.get("holdAmount")) or Decimal("0"),
+        pending=Decimal("0"),
         raw=body,
     )

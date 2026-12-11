@@ -302,6 +302,20 @@ class WithdrawalApiTests(WalletFixtureMixin, TestCase):
         self.assertEqual(withdrawal.status, Withdrawal.Status.PROCESSING)
         self.assertTrue(withdrawal.needs_review)
         self.assertEqual(self.wallet().available_balance, Decimal("50000"))
+        self.assertEqual(withdrawal.provider_disbursement_id, "")
+
+    def test_timeout_keeps_the_id_the_provider_gave(self):
+        # KIRIMDOKU: the inquiry idToken, so the poll can check the transfer.
+        preview, code = self.preview()
+        error = provider_errors.ProviderUnavailable("t", provider_transfer_id="I089180149940")
+        with self.assertLogs("apps.wallets.services", "ERROR"):
+            response = self.submit(preview.data["otp_reference"], code, side_effect=error)
+        self.assertEqual(response.status_code, 201)
+        withdrawal = Withdrawal.objects.get()
+        self.assertEqual(withdrawal.status, Withdrawal.Status.PROCESSING)
+        self.assertTrue(withdrawal.needs_review)
+        self.assertEqual(withdrawal.provider_disbursement_id, "I089180149940")
+        self.assertEqual(self.wallet().available_balance, Decimal("50000"))
 
     def test_history(self):
         preview, code = self.preview()

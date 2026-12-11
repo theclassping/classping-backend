@@ -1,6 +1,6 @@
 """
 DOKU implementation of BaseProvider: DOKU Checkout pay-in (one channel per
-order) and Kirim DOKU payouts (Account Inquiry -> Transfer Bank).
+order) and KIRIMDOKU API v2 payouts (Inquiry -> Remit).
 """
 
 import datetime
@@ -42,13 +42,14 @@ class DokuProvider(BaseProvider):
     constants.CHANNELS (IDR for flat channels, percent for percent channels,
     VAT included). Channels without a rate are not offered.
     ``channel_flat_fees``: IDR added to a percent channel's rate (cards).
-    ``disbursement_fee``: fee per Kirim DOKU transfer, VAT included; None
-    keeps withdrawals disabled. Assumed billed to the DOKU balance, so the
-    bank account receives amount - fee and DOKU debits amount in total.
+    ``disbursement_fee``: Classping's fee per withdrawal, VAT included; None
+    keeps withdrawals disabled. The bank account receives amount - fee;
+    KIRIMDOKU charges its own fee to the deposit on top of the amount sent.
     """
 
     name = constants.PROVIDER_NAME
-    # Kirim DOKU notifications are authenticated only by the static agentKey.
+    # KIRIMDOKU's signature covers agentKey + requestId only (not the body),
+    # so a notification only prompts a Transaction Info check.
     confirm_transfer_callbacks = True
 
     def __init__(self, config=None, channel_fees=None, channel_flat_fees=None, disbursement_fee=None, session=None, now=None):
@@ -60,13 +61,7 @@ class DokuProvider(BaseProvider):
         self.channel_flat_fees = dict(channel_flat_fees or {})
         self.disbursement_fee = disbursement_fee
         self._now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
-        self._private_key = None
-        self.client = DokuClient(self.config, self._load_private_key, session=session)
-
-    def _load_private_key(self):
-        if self._private_key is None:
-            self._private_key = signing.load_private_key(self.config.private_key.encode("utf-8"))
-        return self._private_key
+        self.client = DokuClient(self.config, session=session)
 
     # --- fee configuration ----------------------------------------------
 
@@ -124,7 +119,7 @@ class DokuProvider(BaseProvider):
             raise InvalidCallback("Invalid DOKU notification signature")
         return mapper.transaction_result(_json_object(raw_body))
 
-    # --- payout ----------------------------------------------------------
+    # --- payout: KIRIMDOKU API v2 ---------------------------------------
 
     def transfer_balance(self, request):
         self.config.require_payout_credentials()
@@ -133,64 +128,95 @@ class DokuProvider(BaseProvider):
         bank = mapper.doku_bank(request.bank_code)
         amount_sent = mapper.whole_rupiah(request.amount) - mapper.whole_rupiah(rules.fee)
         if amount_sent <= 0:
-            raise ProviderRejected("Amount does not cover the DOKU transfer fee")
+            raise ProviderRejected("Amount does not cover the transfer fee")
 
-        # 1. Account Inquiry (mandatory; gives the sessionId). Nothing is
-        #    sent yet, so an unanswered inquiry is a plain rejection.
+        # 1. Inquiry (mandatory; gives the idToken). Nothing is sent yet, so
+        #    an unanswered inquiry is a plain rejection.
         try:
-            inquiry = self.client.snap_post(
-                constants.PATH_ACCOUNT_INQUIRY, mapper.inquiry_payload(request, self.config, bank[0], amount_sent)
+            inquiry = self.client.kirimdoku_post(
+                constants.PATH_INQUIRY, mapper.inquiry_payload(request, self.config, bank, amount_sent)
             )
         except ProviderUnavailable as error:
             raise ProviderRejected(
-                "DOKU account inquiry did not answer; nothing was sent", provider_message=error.message, raw=error.raw
+                "KIRIMDOKU inquiry did not answer; nothing was sent", provider_message=error.message, raw=error.raw
             ) from error
         mapper.raise_for_inquiry(inquiry)
 
-        # 2. Transfer Bank. From here an unanswered request is outcome-unknown.
-        body = self.client.snap_post(
-            constants.PATH_TRANSFER_BANK, mapper.transfer_payload(request, self.config, bank, amount_sent, inquiry)
-        )
-        mapper.raise_for_transfer(body)
-        return mapper.transfer_result(body, inquiry, request, bank[0], amount_sent)
+        # 2. Remit. From here an unanswered request is outcome-unknown.
+        payload = mapper.remit_payload(request, self.config, bank, amount_sent, inquiry)
+        try:
+            body = self.client.kirimdoku_post(constants.PATH_REMIT, payload)
+            mapper.raise_for_remit(body)
+        except ProviderUnavailable:
+            body = self._remit_again(payload, inquiry)
+        return mapper.remit_result(body, inquiry, request, amount_sent)
+
+    def _remit_again(self, payload, inquiry):
+        """Remit runs once per idToken: the same idToken again either makes
+        the transfer or returns the transactionId of the one already made.
+        Any other answer leaves the outcome unknown (never a rejection: the
+        first remit may have gone through), with the idToken attached so the
+        transfer can still be checked with Transaction Info."""
+        token = mapper.inquiry_token(inquiry)
+        try:
+            body = self.client.kirimdoku_post(constants.PATH_REMIT, payload)
+        except ProviderUnavailable as error:
+            raise ProviderUnavailable(
+                "KIRIMDOKU remit outcome unknown (inquiry {})".format(token),
+                provider_message=error.provider_message or error.message,
+                raw=error.raw,
+                provider_transfer_id=token,
+            ) from error
+        if str(body.get("status")) != "0" or not (body.get("remit") or {}).get("transactionId"):
+            raise ProviderUnavailable(
+                "KIRIMDOKU remit retry answered {} (inquiry {}); outcome unknown".format(body.get("status"), token),
+                provider_message=str(body.get("message") or ""),
+                raw=body,
+                provider_transfer_id=token,
+            )
+        return body
 
     def transfer_id_for(self, request):
-        """Check Status is keyed by our reference + beneficiary bank/account,
-        so the id is known even when the Transfer Bank response is lost."""
-        bank = constants.BANKS.get(request.bank_code)
-        if bank is None or not request.reference_no or not request.account_number:
-            return None
-        return mapper.transfer_id(request.reference_no, bank[0], request.account_number)
+        """Transaction Info needs KIRIMDOKU's transactionId or the inquiry
+        idToken; neither can be derived from our withdrawal."""
+        return None
 
     def get_transfer_status(self, provider_transfer_id):
-        body = self.client.snap_post(constants.PATH_TRANSFER_STATUS, mapper.status_payload(provider_transfer_id))
-        return mapper.transfer_status_result(body, provider_transfer_id)
+        body = self.client.kirimdoku_post(constants.PATH_TRANSACTION_INFO, mapper.info_payload(provider_transfer_id))
+        return mapper.transaction_info_result(body, provider_transfer_id)
 
     def parse_transfer_callback(self, raw_body, headers, request_path=""):
-        """Kirim DOKU Unpaid / Refund notification. DOKU documents no
-        signature algorithm for it, so the sender is authenticated by the
-        agentKey header (DOKU_PAYOUT_AGENT_KEY) only; the application
-        confirms it with get_transfer_status (confirm_transfer_callbacks)."""
+        """KIRIMDOKU Refund notification: agentKey / requestId / signature
+        headers, signed like our requests. The application still confirms it
+        with get_transfer_status (confirm_transfer_callbacks)."""
         if isinstance(raw_body, str):
             raw_body = raw_body.encode("utf-8")
         headers = _lower_headers(headers)
         agent_key = headers.get("agentkey") or ""
-        if not agent_key or not headers.get("requestid"):
-            raise InvalidCallback("Not a Kirim DOKU notification (no agentKey / requestId)")
-        self.config.require_payout_callback_credentials()
+        request_id = headers.get("requestid") or ""
+        if not agent_key or not request_id:
+            raise InvalidCallback("Not a KIRIMDOKU notification (no agentKey / requestId)")
+        self.config.require_payout_credentials()
         if not hmac.compare_digest(agent_key, self.config.payout_agent_key):
-            raise InvalidCallback("Invalid Kirim DOKU agentKey")
+            raise InvalidCallback("Invalid KIRIMDOKU agentKey")
+        if not signing.verify_kirimdoku_signature(
+            agent_key, request_id, self.config.payout_encryption_key, headers.get("signature") or ""
+        ):
+            raise InvalidCallback("Invalid KIRIMDOKU notification signature")
         body = _json_object(raw_body)
         if not body.get("transactionId"):
-            raise InvalidCallback("Kirim DOKU notification without transactionId")
+            raise InvalidCallback("KIRIMDOKU notification without transactionId")
         return mapper.notify_transfer_result(body)
 
     def get_balance(self):
-        self.config.require_balance_settings()
-        body = self.client.snap_post(
-            constants.PATH_BALANCE_INQUIRY, {"accountNo": self.config.payout_account_no}
-        )
+        body = self.client.kirimdoku_post(constants.PATH_CHECK_BALANCE, auth_in_body=True)
         return mapper.balance_result(body)
+
+    def ping(self):
+        """True when KIRIMDOKU accepts our agentKey and signature."""
+        body = self.client.kirimdoku_post(constants.PATH_PING, auth_in_body=True)
+        mapper.raise_for_status(body, "ping")
+        return True
 
     # --- notification acknowledgement -------------------------------------
 
