@@ -9,10 +9,11 @@ implemented yet: get_balance raises ProviderNotConfigured.
 """
 
 import json
+from decimal import Decimal
 import logging
 
 from payment_aggregator.banks import BANKS
-from payment_aggregator.base import BaseProvider, Channel, WithdrawalRules
+from payment_aggregator.base import BaseProvider, Channel, TransferRequest, WithdrawalRules
 from payment_aggregator.exceptions import (
     InvalidCallback,
     ProviderNotConfigured,
@@ -22,6 +23,7 @@ from payment_aggregator.exceptions import (
 from payment_aggregator.providers.dana import constants, mapper, settlement, signing
 from payment_aggregator.providers.dana.client import DanaClient
 from payment_aggregator.providers.dana.config import DanaConfig
+from payment_aggregator.utils import inquiry_reference
 
 logger = logging.getLogger(__name__)
 
@@ -185,15 +187,11 @@ class DanaProvider(BaseProvider):
         # 1. Bank account inquiry: validates the account before any money
         #    moves. Nothing is sent yet, so no answer is a plain rejection.
         try:
-            inquiry = self.client.post(
-                constants.PATH_BANK_ACCOUNT_INQUIRY,
-                mapper.bank_inquiry_payload(request, self.config, bank_code, amount_sent),
-            )
+            inquiry = self._bank_inquiry(request, bank_code, amount_sent)
         except ProviderUnavailable as error:
             raise ProviderRejected(
                 "DANA account inquiry did not answer; nothing was sent", provider_message=error.message, raw=error.raw
             ) from error
-        mapper.raise_for_bank_inquiry(inquiry)
 
         # 2. Transfer to Bank. From here no answer means outcome unknown; a
         #    retry must reuse partnerReferenceNo (our reference_no).
@@ -202,6 +200,26 @@ class DanaProvider(BaseProvider):
         )
         mapper.raise_for_transfer(body)
         return mapper.transfer_result(body, inquiry, request, amount_sent)
+
+    def _bank_inquiry(self, request, bank_code, amount):
+        inquiry = self.client.post(
+            constants.PATH_BANK_ACCOUNT_INQUIRY, mapper.bank_inquiry_payload(request, self.config, bank_code, amount)
+        )
+        mapper.raise_for_bank_inquiry(inquiry)
+        return inquiry
+
+    def inquire_account(self, bank_code, account_number, account_name=""):
+        """Bank Account Inquiry alone, with its own reference and a small
+        amount (DANA requires both). DANA returns the holder name."""
+        request = TransferRequest(
+            reference_no=inquiry_reference(),
+            amount=Decimal(constants.ACCOUNT_INQUIRY_AMOUNT),
+            bank_code=bank_code,
+            account_number=account_number,
+            account_name=account_name,
+        )
+        inquiry = self._bank_inquiry(request, mapper.dana_bank(bank_code), constants.ACCOUNT_INQUIRY_AMOUNT)
+        return mapper.account_inquiry_result(inquiry, request)
 
     def transfer_id_for(self, request):
         """The status inquiry is keyed by our partnerReferenceNo, so the id is

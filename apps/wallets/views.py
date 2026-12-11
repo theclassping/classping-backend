@@ -18,6 +18,8 @@ from .serializers import (
     LedgerEntryDetailSerializer,
     LedgerEntrySerializer,
     OtpResendRequestSerializer,
+    PayoutAccountInquiryRequestSerializer,
+    PayoutAccountInquirySerializer,
     PayoutAccountSerializer,
     WalletSerializer,
     WithdrawalPreviewRequestSerializer,
@@ -85,6 +87,25 @@ class PayoutAccountViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
         if getattr(self, "swagger_fake_view", False):  # OpenAPI generation
             return PayoutAccount.objects.none()
         return services.payout_account_queryset(self.request.user)
+
+
+class PayoutAccountInquiryThrottle(UserRateThrottle):
+    scope = "payout_inquiry"
+
+
+class PayoutAccountInquiryView(APIView):
+    """POST payout-accounts/inquiry/: check a bank account with the provider
+    and return the holder name (no money moves)."""
+
+    permission_classes = [WithdrawalAccessPermission]
+    throttle_classes = [PayoutAccountInquiryThrottle]
+
+    @extend_schema(request=PayoutAccountInquiryRequestSerializer, responses=PayoutAccountInquirySerializer)
+    def post(self, request):
+        payload = PayoutAccountInquiryRequestSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        check = services.inquire_payout_account(request.user, **payload.validated_data)
+        return Response(PayoutAccountInquirySerializer(check).data)
 
 
 class WithdrawalPreviewView(APIView):

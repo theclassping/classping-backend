@@ -650,3 +650,104 @@ class WithdrawalOtpDebugLogTests(WalletFixtureMixin, TestCase):
     def test_not_logged_without_debug(self):
         code, warnings = self.preview()
         self.assertFalse(any(code in args for args in warnings), warnings)
+
+
+INQUIRE = "apps.wallets.services.PaymentAggregator.inquire_account"
+INQUIRY_URL = "/api/payout-accounts/inquiry/"
+
+
+class PayoutAccountInquiryApiTests(WalletFixtureMixin, TestCase):
+    def inquire(self, user=None, side_effect=None, **body):
+        from payment_aggregator.base import AccountInquiryResult
+
+        payload = {"bank_code": "BCA", "account_number": "5271234567"}
+        payload.update(body)
+        result = AccountInquiryResult(bank_code="BCA", account_number="5271234567", account_name="YAYASAN PENDIDIKAN")
+        with mock.patch(INQUIRE, return_value=result, side_effect=side_effect) as inquire:
+            response = self.client_for(user or self.officer).post(INQUIRY_URL, payload, format="json")
+        return response, inquire
+
+    def test_returns_the_holder_name(self):
+        response, inquire = self.inquire()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            response.data,
+            {
+                "bank_code": "BCA",
+                "bank_name": "BCA",
+                "account_number": "5271234567",
+                "account_holder_name": "YAYASAN PENDIDIKAN",
+            },
+        )
+        inquire.assert_called_once_with("BCA", "5271234567")
+        # Nothing is saved and no money moves.
+        self.assertEqual(PayoutAccount.objects.count(), 0)
+        self.assertEqual(self.wallet().available_balance, Decimal("150000"))
+
+    def test_principal_can_check_but_not_teacher(self):
+        self.assertEqual(self.inquire(user=self.principal)[0].status_code, 200)
+        for user in (self.teacher, self.teacher_staff_role, self.parent):
+            with self.subTest(user=user.email):
+                response, inquire = self.inquire(user=user)
+                self.assertEqual(response.status_code, 403)
+                inquire.assert_not_called()
+
+    def test_input_is_validated_before_the_provider(self):
+        for body in ({"account_number": "12ab"}, {"account_number": ""}, {"bank_code": ""}):
+            with self.subTest(body=body):
+                response, inquire = self.inquire(**body)
+                self.assertEqual(response.status_code, 400)
+                inquire.assert_not_called()
+        response, inquire = self.inquire(bank_code="NOPE")
+        self.assertEqual(response.data["code"], "PAYOUT_BANK_NOT_SUPPORTED")
+        inquire.assert_not_called()
+
+    def test_provider_errors(self):
+        cases = [
+            (provider_errors.InvalidDestinationAccount("bad"), 400, "PAYOUT_ACCOUNT_INVALID"),
+            (provider_errors.InsufficientProviderBalance("low"), 503, "PROVIDER_BALANCE_INSUFFICIENT"),
+            (provider_errors.ProviderRejected("no"), 503, "PROVIDER_UNAVAILABLE"),
+            (provider_errors.ProviderUnavailable("t"), 503, "PROVIDER_UNAVAILABLE"),
+            (provider_errors.ProviderAccessDenied("ip"), 503, "PROVIDER_UNAVAILABLE"),
+            (provider_errors.OperationNotSupported("none"), 503, "PROVIDER_UNAVAILABLE"),
+        ]
+        for error, status_code, code in cases:
+            with self.subTest(error=type(error).__name__):
+                if status_code == 503:
+                    with self.assertLogs("apps.wallets.services", "ERROR"):
+                        response, _ = self.inquire(side_effect=error)
+                else:
+                    response, _ = self.inquire(side_effect=error)
+                self.assertEqual((response.status_code, response.data["code"]), (status_code, code))
+
+    def test_no_name_from_provider_is_blank(self):
+        from payment_aggregator.base import AccountInquiryResult
+
+        result = AccountInquiryResult(bank_code="BCA", account_number="5271234567")
+        with mock.patch(INQUIRE, return_value=result):
+            response = self.client_for(self.officer).post(
+                INQUIRY_URL, {"bank_code": "BCA", "account_number": "5271234567"}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["account_holder_name"], "")
+
+    def test_real_dana_provider_request(self):
+        """End to end through the active DANA test provider."""
+        from apps.payment_aggregator.aggregator import set_provider
+        from apps.payment_aggregator.testing import make_provider
+        from payment_aggregator.testing import FakeResponse
+
+        provider, session = make_provider(FakeResponse(body={
+            "responseCode": "2004200",
+            "responseMessage": "Successful",
+            "beneficiaryAccountNumber": "5271234567",
+            "beneficiaryAccountName": "YAYASAN PENDIDIKAN",
+            "beneficiaryBankCode": "014",
+        }))
+        set_provider(provider)
+        response = self.client_for(self.officer).post(
+            INQUIRY_URL, {"bank_code": "BCA", "account_number": "5271234567"}, format="json"
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["account_holder_name"], "YAYASAN PENDIDIKAN")
+        self.assertTrue(session.calls[0]["url"].endswith("/v1.0/emoney/bank-account-inquiry.htm"))

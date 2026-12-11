@@ -232,6 +232,40 @@ def payout_account_queryset(user):
     return PayoutAccount.objects.filter(branch=get_withdrawal_branch(user))
 
 
+@dataclass(frozen=True)
+class PayoutAccountCheck:
+    bank_code: str
+    bank_name: str
+    account_number: str
+    # The holder name the bank returned; "" when the provider gives none.
+    account_holder_name: str
+
+
+def inquire_payout_account(user, bank_code, account_number):
+    """Check a bank account with the active provider before it is used
+    (no money moves). Only the branch principal / officer may call it."""
+    get_withdrawal_branch(user)
+    if not PaymentAggregator.is_supported_bank(bank_code):
+        raise errors.PayoutBankNotSupported()
+    try:
+        result = PaymentAggregator.inquire_account(bank_code, account_number)
+    except provider_errors.InvalidDestinationAccount:
+        raise errors.PayoutAccountInvalid()
+    except provider_errors.InsufficientProviderBalance:
+        logger.error("Provider payout balance too low for an account inquiry")
+        raise errors.ProviderBalanceInsufficient("Account checks are temporarily unavailable.")
+    except provider_errors.PaymentAggregatorError as error:
+        # Refused for another reason, no answer, not configured / supported.
+        logger.error("Payout account inquiry failed: %s (%s)", error.message, error.provider_message)
+        raise ProviderUnavailable("The bank account could not be checked; please try again.")
+    return PayoutAccountCheck(
+        bank_code=bank_code,
+        bank_name=PaymentAggregator.get_banks().get(bank_code, bank_code),
+        account_number=result.account_number or account_number,
+        account_holder_name=result.account_name,
+    )
+
+
 def withdrawal_queryset(user):
     return Withdrawal.objects.filter(branch=get_withdrawal_branch(user))
 

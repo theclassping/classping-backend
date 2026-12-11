@@ -11,6 +11,7 @@ import re
 from decimal import Decimal, InvalidOperation
 
 from payment_aggregator.base import (
+    AccountInquiryResult,
     BillingResult,
     BillingStatus,
     ProviderBalance,
@@ -304,6 +305,18 @@ def inquiry_token(inquiry):
 def inquiry_account_name(inquiry, request):
     """The holder name the bank returned, else the one entered."""
     return str((inquiry.get("beneficiaryAccount") or {}).get("name") or request.account_name)
+
+
+def account_inquiry_result(body, request):
+    """Only the name KIRIMDOKU returns is reported, never the one we sent
+    (staging returned none)."""
+    account = body.get("beneficiaryAccount") or {}
+    return AccountInquiryResult(
+        bank_code=request.bank_code,
+        account_number=str(account.get("number") or request.account_number),
+        account_name=str(account.get("name") or ""),
+        raw=body,
+    )
 
 
 def remit_payload(request, config, bank, amount, inquiry):

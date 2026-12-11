@@ -111,6 +111,9 @@ class PaymentAggregator:
 
     # --- payout ----------------------------------------------------------
 
+    def inquire_account(self, bank_code, account_number, account_name=""):
+        return self.provider.inquire_account(bank_code, account_number, account_name=account_name)
+
     def transfer_balance(self, request):
         return self.provider.transfer_balance(request)
 

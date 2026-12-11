@@ -2,6 +2,7 @@
 
 import os
 import re
+import uuid
 
 # Secrets and payer personal data masked before a payload is logged.
 _SECRET_FIELDS = re.compile(
@@ -27,3 +28,9 @@ def safe_preview(text, limit=1000):
 def safe_response_preview(response, limit=1000):
     """Return a bounded provider response sample with common secrets masked."""
     return safe_preview(response.text, limit)
+
+
+def inquiry_reference():
+    """Reference for an account inquiry that belongs to no withdrawal:
+    unique per call, 28 characters."""
+    return "INQ-" + uuid.uuid4().hex[:24]
